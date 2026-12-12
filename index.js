@@ -9,7 +9,8 @@
  * 4) Агент задач (agents/tasksAgent.js) бере зміст і повертає JSON задач:
  *    заголовок, відповідальний, дедлайн, зміст
  * 5) JSON пушиться в Trello: картка на задачу з описом, дедлайном і учасником
- * 6) /test — бере followup_test.txt → follow-up → JSON → Trello (без голосу)
+ * 6) Кожен відповідальний отримує особистий DM зі своїми задачами
+ * 7) /test — бере followup_test.txt → follow-up → JSON → Trello → DM (без голосу)
  *
  * Секрети (DISCORD_TOKEN, OPENAI_API_KEY, TRELLO_API_KEY, TRELLO_TOKEN,
  * TRELLO_BOARD_ID / TRELLO_LIST_ID) читаються з файлу .env.
@@ -62,6 +63,10 @@ const { toFile } = require('openai');
 // Агент задач: зміст розмови → JSON список задач.
 const { runTasksAgent } = require('./agents/tasksAgent');
 const { uploadTasksToTrello } = require('./services/trelloTasks');
+const {
+  notifyAssigneesByDm,
+  formatDmNotifyForDiscord,
+} = require('./services/taskDmNotify');
 
 // --- Конфігурація з оточення та константи аудіо ---
 
@@ -162,7 +167,12 @@ const commands = [
  * - GuildVoiceStates: відстеження хто зайшов/вийшов з voice (для auto-leave)
  */
 const client = new Client({
-  intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildVoiceStates],
+  // GuildMembers потрібен, щоб знаходити учасників за ніком для особистих DM.
+  intents: [
+    GatewayIntentBits.Guilds,
+    GatewayIntentBits.GuildVoiceStates,
+    GatewayIntentBits.GuildMembers,
+  ],
 });
 
 /**
@@ -373,12 +383,28 @@ async function handleTest(interaction) {
       buildTrelloUploadEmbed(trelloResult),
     );
 
+    await interaction.editReply('Картки в Trello готові. Надсилаю особисті DM...');
+
+    const dmResult = await notifyAssigneesByDm({
+      guild: interaction.guild,
+      tasks: tasksPayload.tasks,
+      trelloCreated: trelloResult.created,
+      boardName: trelloResult.boardName,
+      listName: trelloResult.listName,
+    });
+
+    const dmReport = formatDmNotifyForDiscord(dmResult);
+    if (dmReport) {
+      await sendLongMessage(interaction.channel, dmReport);
+    }
+
     await interaction.editReply({
       content:
         `Тест завершено: \`followup_test.txt\` → follow-up → JSON → Trello` +
         (trelloResult.created?.length
-          ? ` (${trelloResult.created.length} карток).`
-          : '.'),
+          ? ` (${trelloResult.created.length} карток)`
+          : '') +
+        (dmResult.sent?.length ? ` → DM (${dmResult.sent.length}).` : '.'),
       files,
     });
   } catch (error) {
@@ -623,6 +649,8 @@ async function handleStop(interaction) {
       tasksPosted: processed.tasksPosted,
       trelloError: processed.trelloError,
       trelloUploaded: processed.trelloUploaded,
+      dmNotified: processed.dmNotified,
+      dmError: processed.dmError,
       audioAttached: processed.files.includes(result.filePath),
     }),
   };
@@ -819,6 +847,8 @@ async function processTranscriptAndSummary({
   let summaryPosted = false;
   let tasksPosted = false;
   let trelloUploaded = false;
+  let dmNotified = false;
+  let dmError = null;
 
   // --- Крок 1: Speech-to-Text з іменами ---
   try {
@@ -844,6 +874,8 @@ async function processTranscriptAndSummary({
       summaryPosted,
       tasksPosted,
       trelloUploaded,
+      dmNotified,
+      dmError,
     };
   }
 
@@ -862,6 +894,8 @@ async function processTranscriptAndSummary({
       summaryPosted,
       tasksPosted,
       trelloUploaded,
+      dmNotified,
+      dmError,
     };
   }
 
@@ -945,6 +979,36 @@ async function processTranscriptAndSummary({
               buildTrelloUploadEmbed(trelloResult),
             );
           }
+
+          // --- Крок 5: особисті DM кожному відповідальному ---
+          try {
+            const preferredMembers = [
+              ...new Set((segments || []).map((segment) => segment.userId).filter(Boolean)),
+            ].map((userId) => ({ userId }));
+
+            const dmResult = await notifyAssigneesByDm({
+              guild,
+              tasks: tasksPayload.tasks,
+              trelloCreated: trelloResult.created,
+              boardName: trelloResult.boardName,
+              listName: trelloResult.listName,
+              preferredMembers,
+            });
+            dmNotified = Boolean(dmResult.sent?.length);
+            const dmReport = formatDmNotifyForDiscord(dmResult);
+            if (dmReport && (textChannel?.isTextBased?.() || textChannel?.send)) {
+              await sendLongMessage(textChannel, dmReport);
+            }
+          } catch (error) {
+            console.error('Task DM notify failed:', error);
+            dmError = error.message || 'невідома помилка';
+            if (textChannel?.isTextBased?.() || textChannel?.send) {
+              await sendLongMessage(
+                textChannel,
+                `📬 **DM:** не вдалося надіслати особисті задачі — ${dmError}`,
+              );
+            }
+          }
         } catch (error) {
           console.error('Trello upload failed:', error);
           trelloError = error.message || 'невідома помилка';
@@ -977,6 +1041,8 @@ async function processTranscriptAndSummary({
     summaryPosted,
     tasksPosted,
     trelloUploaded,
+    dmNotified,
+    dmError,
   };
 }
 
@@ -1218,6 +1284,8 @@ function buildStopReply({
   tasksPosted,
   trelloError,
   trelloUploaded,
+  dmNotified,
+  dmError,
   audioAttached,
 }) {
   const lines = [`Запис збережено: \`${path.basename(audioPath)}\``];
@@ -1253,6 +1321,12 @@ function buildStopReply({
     lines.push('Картки задач створено в Trello (опис + дедлайн + учасник).');
   } else if (trelloError) {
     lines.push(`Trello: ${trelloError}`);
+  }
+
+  if (dmNotified) {
+    lines.push('Особисті задачі надіслано учасникам у DM.');
+  } else if (dmError) {
+    lines.push(`DM з задачами: ${dmError}`);
   }
 
   lines.push('', '**Транскрипт (хто що сказав):**');

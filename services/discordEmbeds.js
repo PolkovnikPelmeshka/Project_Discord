@@ -192,10 +192,64 @@ function buildTrelloErrorEmbed(message) {
     .setTimestamp();
 }
 
+/**
+ * Особистий embed у DM: лише задачі цього учасника + лінки на Trello.
+ */
+function buildPersonalTasksEmbed(tasks, options = {}) {
+  const {
+    assigneeName = 'учасник',
+    boardName = null,
+    listName = null,
+    color = COLORS.success,
+  } = options;
+
+  const embed = new EmbedBuilder()
+    .setColor(color)
+    .setTitle(`📬 Твої задачі після Follow-up`)
+    .setDescription(
+      [
+        `Привіт, **${assigneeName}**!`,
+        `Ось ${tasks.length} задач(і), закріплені за тобою.`,
+        boardName || listName
+          ? `🗂 ${[boardName, listName].filter(Boolean).join(' → ')}`
+          : null,
+      ]
+        .filter(Boolean)
+        .join('\n'),
+    )
+    .setTimestamp();
+
+  for (const [index, task] of tasks.slice(0, 25).entries()) {
+    const due = task.дедлайн || (task.due ? String(task.due).slice(0, 10) : null) || 'без дедлайну';
+    const body = task.зміст || '—';
+    const link = task.url ? `[відкрити в Trello](${task.url})` : null;
+    const value = [
+      `⏰ **Дедлайн:** ${due}`,
+      `📄 **Зміст:** ${truncate(body, 700)}`,
+      link ? `🔗 ${link}` : null,
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    embed.addFields({
+      name: `🎯 ${index + 1}. ${truncate(task.title || 'Без назви', 200)}`.slice(0, 256),
+      value: truncate(value, 1024),
+      inline: false,
+    });
+  }
+
+  if (tasks.length > 25) {
+    embed.setFooter({ text: `Показано 25 з ${tasks.length} задач` });
+  }
+
+  return embed;
+}
+
 module.exports = {
   COLORS,
   buildFollowUpEmbed,
   buildTasksEmbed,
   buildTrelloUploadEmbed,
   buildTrelloErrorEmbed,
+  buildPersonalTasksEmbed,
 };
