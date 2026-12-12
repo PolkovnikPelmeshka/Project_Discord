@@ -200,6 +200,7 @@ function buildPersonalTasksEmbed(tasks, options = {}) {
     assigneeName = 'учасник',
     boardName = null,
     listName = null,
+    hasTranscript = false,
     color = COLORS.success,
   } = options;
 
@@ -213,6 +214,7 @@ function buildPersonalTasksEmbed(tasks, options = {}) {
         boardName || listName
           ? `🗂 ${[boardName, listName].filter(Boolean).join(' → ')}`
           : null,
+        hasTranscript ? '📎 У вкладенні — повний транскрипт розмови.' : null,
       ]
         .filter(Boolean)
         .join('\n'),
@@ -245,6 +247,49 @@ function buildPersonalTasksEmbed(tasks, options = {}) {
   return embed;
 }
 
+/**
+ * Відповідь /ask по останній зустрічі.
+ */
+function buildAskEmbed({
+  question,
+  answer,
+  meetingId = null,
+  hasSummary = false,
+  hasTranscript = false,
+}) {
+  const sources = [
+    hasSummary ? 'follow-up' : null,
+    hasTranscript ? 'транскрипт' : null,
+  ].filter(Boolean);
+
+  const embed = new EmbedBuilder()
+    .setColor(COLORS.followUp)
+    .setTitle('💬 Питання по зустрічі')
+    .addFields({
+      name: '❓ Питання',
+      value: truncate(question, 1024),
+      inline: false,
+    })
+    .setTimestamp();
+
+  if (answer.length <= 1024) {
+    embed.addFields({
+      name: '🤖 Відповідь',
+      value: answer,
+      inline: false,
+    });
+  } else {
+    embed.setDescription(truncate(answer, 4096));
+  }
+
+  const footerParts = [];
+  if (meetingId) footerParts.push(`зустріч: ${meetingId}`);
+  if (sources.length) footerParts.push(`джерела: ${sources.join(' + ')}`);
+  if (footerParts.length) embed.setFooter({ text: footerParts.join(' · ') });
+
+  return embed;
+}
+
 module.exports = {
   COLORS,
   buildFollowUpEmbed,
@@ -252,4 +297,5 @@ module.exports = {
   buildTrelloUploadEmbed,
   buildTrelloErrorEmbed,
   buildPersonalTasksEmbed,
+  buildAskEmbed,
 };

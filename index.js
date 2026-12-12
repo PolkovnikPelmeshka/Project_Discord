@@ -2,7 +2,8 @@
  * Discord-бот для запису голосових розмов.
  *
  * Загальний пайплайн:
- * 1) /join  — бот заходить у голосовий канал і починає записувати кожного, хто говорить
+ * 1) Авто-join — коли в voice ≥2 людей (не ботів), бот сам заходить і починає запис
+ *    (або вручну /join)
  * 2) під час розмови аудіо зберігається в пам’яті окремими сегментами (по userId)
  * 3) /stop  — бот змішує сегменти в один WAV, робить STT з іменами, генерує підсумок ШІ
  *            і надсилає підсумок у текстовий канал
@@ -11,6 +12,7 @@
  * 5) JSON пушиться в Trello: картка на задачу з описом, дедлайном і учасником
  * 6) Кожен відповідальний отримує особистий DM зі своїми задачами
  * 7) /test — бере followup_test.txt → follow-up → JSON → Trello → DM (без голосу)
+ * 8) /ask  — питання по змісту останньої зустрічі (ШІ відповідає з follow-up/транскрипту)
  *
  * Секрети (DISCORD_TOKEN, OPENAI_API_KEY, TRELLO_API_KEY, TRELLO_TOKEN,
  * TRELLO_BOARD_ID / TRELLO_LIST_ID) читаються з файлу .env.
@@ -34,12 +36,17 @@ const {
   SlashCommandBuilder,
   ChannelType,
   MessageFlags,
+  ModalBuilder,
+  TextInputBuilder,
+  TextInputStyle,
+  ActionRowBuilder,
 } = require('discord.js');
 const {
   buildFollowUpEmbed,
   buildTasksEmbed,
   buildTrelloUploadEmbed,
   buildTrelloErrorEmbed,
+  buildAskEmbed,
 } = require('./services/discordEmbeds');
 
 // Голосовий шар Discord:
@@ -62,11 +69,13 @@ const OpenAI = require('openai');
 const { toFile } = require('openai');
 // Агент задач: зміст розмови → JSON список задач.
 const { runTasksAgent } = require('./agents/tasksAgent');
+const { runAskAgent } = require('./agents/askAgent');
 const { uploadTasksToTrello } = require('./services/trelloTasks');
 const {
   notifyAssigneesByDm,
   formatDmNotifyForDiscord,
 } = require('./services/taskDmNotify');
+const { findLatestMeeting } = require('./services/lastMeeting');
 
 // --- Конфігурація з оточення та константи аудіо ---
 
@@ -84,6 +93,15 @@ const TRELLO_API_BASE = 'https://api.trello.com/1';
 const RECORDINGS_DIR = path.join(__dirname, 'recordings');
 // Тестова розмова для /test.
 const FOLLOWUP_TEST_FILE = path.join(__dirname, 'followup_test.txt');
+// Автопідключення до voice, коли людей (не ботів) ≥ цього числа.
+const AUTO_JOIN_MIN_HUMANS = Math.max(
+  2,
+  Number(process.env.AUTO_JOIN_MIN_HUMANS || 2) || 2,
+);
+// Куди слати follow-up після авто-join (опційно). Інакше — system / перший текст-канал.
+const AUTO_JOIN_TEXT_CHANNEL_ID = process.env.AUTO_JOIN_TEXT_CHANNEL_ID || '';
+// Guild-и, де зараз іде авто-join (анти-даблклік).
+const autoJoiningGuilds = new Set();
 
 // Параметри аудіо Discord voice (стандарт для @discordjs/voice):
 // 48 kHz, стерео, 16-bit PCM little-endian.
@@ -158,6 +176,11 @@ const commands = [
     .setName('test')
     .setDescription('Тест: followup_test.txt → follow-up → JSON → Trello')
     .toJSON(),
+  // Питання по останній зустрічі (без опцій — питання в модалці).
+  new SlashCommandBuilder()
+    .setName('ask')
+    .setDescription('Питання по змісту останньої зустрічі')
+    .toJSON(),
 ];
 
 /**
@@ -195,48 +218,60 @@ client.once(Events.ClientReady, async (readyClient) => {
 
 /**
  * Реакція на зміну голосового стану учасників.
- * Потрібно, щоб бот сам вийшов і зберіг запис, коли в його каналі не лишилось людей.
- *
- * VoiceStateUpdate спрацьовує на будь-який join/leave/move/mute тощо.
- * Ми фільтруємо лише події, що стосуються каналу, де зараз сидить бот.
+ * - авто-join, коли в каналі ≥ AUTO_JOIN_MIN_HUMANS людей;
+ * - auto-leave + збереження запису, коли канал бота порожній.
  */
 client.on(Events.VoiceStateUpdate, (oldState, newState) => {
+  // Ігноруємо власні mute/deaf/join бота.
+  if (newState.id === client.user?.id || oldState.id === client.user?.id) {
+    return;
+  }
+
   const guild = oldState.guild ?? newState.guild;
-  // Якщо бот не підключений до voice на цьому сервері — нічого робити.
+
+  // Авто-join: хтось зайшов / перейшов у voice з достатньою кількістю людей.
+  const joinedOrMoved =
+    newState.channelId &&
+    newState.channelId !== oldState.channelId &&
+    newState.channel?.type === ChannelType.GuildVoice;
+
+  if (joinedOrMoved) {
+    void maybeAutoJoinVoice(newState.channel);
+  }
+
+  // Auto-leave лише для каналу, де зараз сидить бот.
   const connection = getVoiceConnection(guild.id);
   if (!connection) return;
 
   const botChannelId = connection.joinConfig.channelId;
-  // Людина вийшла саме з каналу бота (або перейшла в інший).
   const leftBotChannel =
     oldState.channelId === botChannelId && newState.channelId !== botChannelId;
-  // Людина зайшла саме в канал бота.
   const joinedBotChannel =
     newState.channelId === botChannelId && oldState.channelId !== botChannelId;
 
-  // Ігноруємо mute/deaf і зміни в інших каналах.
   if (!leftBotChannel && !joinedBotChannel) return;
 
   const channel = guild.channels.cache.get(botChannelId);
-  // Канал зник/не в кеші — просто рвемо з’єднання і фіналізуємо запис.
   if (!channel) {
-    // void = свідомо не чекаємо Promise (fire-and-forget у event handler).
     void finalizeRecording(guild.id, { destroyConnection: true });
     return;
   }
 
-  // Якщо канал порожній від людей — зберегти + підсумок + вийти.
   void leaveIfEmpty(channel);
 });
 
 /**
- * Обробник усіх взаємодій (кнопки, меню, команди...).
- * Нас цікавлять лише slash-команди (Chat Input).
+ * Обробник взаємодій: slash-команди + модалка /ask.
  */
 client.on(Events.InteractionCreate, async (interaction) => {
-  if (!interaction.isChatInputCommand()) return;
-
   try {
+    if (interaction.isModalSubmit() && interaction.customId === 'ask-modal') {
+      await handleAskModal(interaction);
+      return;
+    }
+
+    if (!interaction.isChatInputCommand()) return;
+
     // /ping — миттєва відповідь для health-check.
     if (interaction.commandName === 'ping') {
       await interaction.reply('Pong!');
@@ -264,6 +299,12 @@ client.on(Events.InteractionCreate, async (interaction) => {
     // /test — followup_test.txt → follow-up → JSON → Trello.
     if (interaction.commandName === 'test') {
       await handleTest(interaction);
+      return;
+    }
+
+    // /ask — відкриває модалку з питанням (без параметрів slash).
+    if (interaction.commandName === 'ask') {
+      await handleAsk(interaction);
     }
   } catch (error) {
     // Будь-яка неперехоплена помилка в хендлері команди.
@@ -275,7 +316,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
         content: message,
         flags: MessageFlags.Ephemeral,
       });
-    } else {
+    } else if (interaction.isRepliable?.()) {
       await interaction.reply({
         content: message,
         flags: MessageFlags.Ephemeral,
@@ -313,6 +354,10 @@ async function handleTest(interaction) {
 
   try {
     await interaction.editReply('Читаю `followup_test.txt` і роблю follow-up...');
+
+    const transcriptPath = `${outBase}.transcript.txt`;
+    fs.writeFileSync(transcriptPath, conversationText, 'utf8');
+    files.push(transcriptPath);
 
     const summary = await summarizeMeeting(conversationText);
     const summaryPath = `${outBase}.summary.txt`;
@@ -391,6 +436,7 @@ async function handleTest(interaction) {
       trelloCreated: trelloResult.created,
       boardName: trelloResult.boardName,
       listName: trelloResult.listName,
+      transcriptPath,
     });
 
     const dmReport = formatDmNotifyForDiscord(dmResult);
@@ -411,6 +457,93 @@ async function handleTest(interaction) {
     console.error('/test failed:', error);
     await interaction.editReply(
       `Тест не вдався: ${error.message || 'невідома помилка'}`,
+    );
+  }
+}
+
+/**
+ * /ask — відкриває модалку (без параметра в slash-команді).
+ */
+async function handleAsk(interaction) {
+  if (!openai) {
+    await interaction.reply({
+      content: 'OPENAI_API_KEY не налаштовано — /ask недоступний.',
+      flags: MessageFlags.Ephemeral,
+    });
+    return;
+  }
+
+  const modal = new ModalBuilder()
+    .setCustomId('ask-modal')
+    .setTitle('Питання по зустрічі');
+
+  const questionInput = new TextInputBuilder()
+    .setCustomId('ask-question')
+    .setLabel('Наприклад: що вирішили про дизайн?')
+    .setStyle(TextInputStyle.Paragraph)
+    .setRequired(true)
+    .setMinLength(3)
+    .setMaxLength(500);
+
+  modal.addComponents(new ActionRowBuilder().addComponents(questionInput));
+  await interaction.showModal(modal);
+}
+
+/**
+ * Відповідь після submit модалки /ask.
+ */
+async function handleAskModal(interaction) {
+  const question = interaction.fields.getTextInputValue('ask-question').trim();
+  if (!question) {
+    await interaction.reply({
+      content: 'Напиши питання, наприклад: «що вирішили про дизайн?»',
+      flags: MessageFlags.Ephemeral,
+    });
+    return;
+  }
+
+  if (!openai) {
+    await interaction.reply({
+      content: 'OPENAI_API_KEY не налаштовано — /ask недоступний.',
+      flags: MessageFlags.Ephemeral,
+    });
+    return;
+  }
+
+  await interaction.deferReply();
+
+  const meeting = findLatestMeeting(RECORDINGS_DIR, {
+    guildId: interaction.guildId || null,
+  });
+
+  if (!meeting) {
+    await interaction.editReply(
+      'Ще немає збереженої зустрічі. Зроби запис (/join → /stop), авто-join або /test.',
+    );
+    return;
+  }
+
+  try {
+    const answer = await runAskAgent(question, meeting, {
+      openai,
+      model: TASKS_MODEL,
+    });
+
+    await interaction.editReply({
+      embeds: [
+        buildAskEmbed({
+          question,
+          answer,
+          meetingId: meeting.id,
+          hasSummary: Boolean(meeting.summary),
+          hasTranscript: Boolean(meeting.transcript),
+        }),
+      ],
+    });
+  } catch (error) {
+    console.error('/ask failed:', error);
+    await interaction.editReply(
+      `Не вдалося відповісти: ${error.message || 'невідома помилка'}`,
     );
   }
 }
@@ -532,7 +665,7 @@ async function handleJoin(interaction) {
   }
 
   // Одна активна сесія на guild — щоб не плутати сегменти/файли.
-  if (recordingSessions.has(interaction.guild.id)) {
+  if (recordingSessions.has(interaction.guild.id) || autoJoiningGuilds.has(interaction.guild.id)) {
     await interaction.reply({
       content: 'Запис уже йде. Спочатку зупини його командою /stop.',
       ephemeral: true,
@@ -544,46 +677,141 @@ async function handleJoin(interaction) {
   // а join може зайняти довше). Після цього відповідаємо через editReply.
   await interaction.deferReply();
 
-  // Якщо бот уже десь у voice на цьому сервері — спочатку від’єднуємось.
-  const existing = getVoiceConnection(interaction.guild.id);
+  await joinAndStartRecording(voiceChannel, {
+    textChannelId: interaction.channelId,
+    announceReason: 'manual',
+  });
+
+  await interaction.editReply(
+    `Зайшов у ${voiceChannel} і почав запис. Зупинити: /stop`,
+  );
+}
+
+/**
+ * Автопідключення: якщо в voice-каналі ≥ AUTO_JOIN_MIN_HUMANS людей
+ * і бот ще не записує на цьому сервері — заходимо й стартуємо запис.
+ */
+async function maybeAutoJoinVoice(voiceChannel) {
+  if (!voiceChannel || voiceChannel.type !== ChannelType.GuildVoice) return;
+
+  const guild = voiceChannel.guild;
+  if (!guild) return;
+
+  // AFK-канал не записуємо.
+  if (guild.afkChannelId && voiceChannel.id === guild.afkChannelId) return;
+
+  const humans = nonBotMembers(voiceChannel).size;
+  if (humans < AUTO_JOIN_MIN_HUMANS) return;
+
+  // Уже в цьому каналі / уже пишемо / уже заходимо.
+  const connection = getVoiceConnection(guild.id);
+  if (connection?.joinConfig?.channelId === voiceChannel.id) return;
+  if (recordingSessions.has(guild.id) || autoJoiningGuilds.has(guild.id)) return;
+
+  const me = guild.members.me || (await guild.members.fetchMe().catch(() => null));
+  if (!me) return;
+
+  const permissions = voiceChannel.permissionsFor(me);
+  if (!permissions?.has(['Connect', 'Speak', 'ViewChannel', 'SendMessages'])) {
+    console.warn(
+      `Auto-join skipped for #${voiceChannel.name}: missing Connect/Speak/View/Send`,
+    );
+    return;
+  }
+
+  autoJoiningGuilds.add(guild.id);
+  try {
+    // Ще раз перевіряємо після lock (race між двома voice updates).
+    if (recordingSessions.has(guild.id)) return;
+    if (nonBotMembers(voiceChannel).size < AUTO_JOIN_MIN_HUMANS) return;
+
+    const textChannelId = await resolveFollowUpTextChannelId(guild);
+    console.log(
+      `Auto-join: ${guild.name} / #${voiceChannel.name} (${nonBotMembers(voiceChannel).size} people)`,
+    );
+
+    await joinAndStartRecording(voiceChannel, {
+      textChannelId,
+      announceReason: 'auto',
+    });
+  } catch (error) {
+    console.error('Auto-join failed:', error);
+    const existing = getVoiceConnection(guild.id);
+    if (existing && !recordingSessions.has(guild.id)) {
+      existing.destroy();
+    }
+  } finally {
+    autoJoiningGuilds.delete(guild.id);
+  }
+}
+
+/**
+ * Спільна логіка join для /join і автопідключення.
+ * selfDeaf: false — інакше Discord не віддає чуже аудіо.
+ * selfMute: true — бот лише слухає.
+ */
+async function joinAndStartRecording(
+  voiceChannel,
+  { textChannelId, announceReason = 'manual' } = {},
+) {
+  const guild = voiceChannel.guild;
+
+  const existing = getVoiceConnection(guild.id);
   if (existing) existing.destroy();
 
-  /**
-   * Підключення до voice.
-   * selfDeaf: false — ОБОВ’ЯЗКОВО, інакше Discord не віддає аудіо інших користувачів.
-   * selfMute: true — бот сам не говорить у канал (лише слухає/записує).
-   */
   const connection = joinVoiceChannel({
     channelId: voiceChannel.id,
-    guildId: interaction.guild.id,
-    adapterCreator: interaction.guild.voiceAdapterCreator,
+    guildId: guild.id,
+    adapterCreator: guild.voiceAdapterCreator,
     selfDeaf: false,
     selfMute: true,
   });
 
-  // Чекаємо Ready максимум 20 секунд; якщо не вийде — кинеться помилка в catch InteractionCreate.
   await entersState(connection, VoiceConnectionStatus.Ready, 20_000);
 
-  // Стартуємо сесію запису. textChannelId запам’ятовуємо, щоб при auto-leave
-  // надіслати підсумок у той самий текстовий канал, звідки викликали /join.
-  startRecording(connection, interaction.guild.id, voiceChannel.id, {
-    textChannelId: interaction.channelId,
+  startRecording(connection, guild.id, voiceChannel.id, {
+    textChannelId: textChannelId || null,
   });
 
-  // Повідомляємо людей у voice-каналі, що почався запис (згадки @user).
-  const participants = voiceChannel.members.filter((m) => !m.user.bot);
+  const participants = nonBotMembers(voiceChannel);
   const mentions = participants.map((m) => `<@${m.id}>`).join(' ');
-  const recordingNotice = mentions
-    ? `${mentions}\nЗапис почався.`
-    : 'Запис почався.';
+  const suffix =
+    announceReason === 'auto'
+      ? 'Запис почався автоматично (≥2 учасники). Зупинити: /stop'
+      : 'Запис почався. Зупинити: /stop';
+  const recordingNotice = mentions ? `${mentions}\n${suffix}` : suffix;
+  await voiceChannel.send(recordingNotice).catch((error) => {
+    console.warn('Could not announce recording in voice channel:', error.message);
+  });
 
-  await voiceChannel.send(recordingNotice);
-  await interaction.editReply(
-    `Зайшов у ${voiceChannel} і почав запис. Зупинити: /stop`,
-  );
-
-  // На випадок race condition: якщо всі вже вийшли саме під час join.
   await leaveIfEmpty(voiceChannel);
+}
+
+/**
+ * Текстовий канал для follow-up після авто-join.
+ * Пріоритет: AUTO_JOIN_TEXT_CHANNEL_ID → system channel → перший доступний text.
+ */
+async function resolveFollowUpTextChannelId(guild) {
+  if (AUTO_JOIN_TEXT_CHANNEL_ID) {
+    const configured = await guild.channels
+      .fetch(AUTO_JOIN_TEXT_CHANNEL_ID)
+      .catch(() => null);
+    if (configured?.isTextBased?.()) return configured.id;
+  }
+
+  if (guild.systemChannelId) {
+    const system = await guild.channels.fetch(guild.systemChannelId).catch(() => null);
+    if (system?.isTextBased?.()) return system.id;
+  }
+
+  const me = guild.members.me;
+  const textChannel = guild.channels.cache.find((channel) => {
+    if (!channel.isTextBased?.() || channel.isThread?.()) return false;
+    if (!me) return true;
+    return channel.permissionsFor(me)?.has(['ViewChannel', 'SendMessages']);
+  });
+
+  return textChannel?.id || null;
 }
 
 /**
@@ -993,6 +1221,7 @@ async function processTranscriptAndSummary({
               boardName: trelloResult.boardName,
               listName: trelloResult.listName,
               preferredMembers,
+              transcriptPath,
             });
             dmNotified = Boolean(dmResult.sent?.length);
             const dmReport = formatDmNotifyForDiscord(dmResult);

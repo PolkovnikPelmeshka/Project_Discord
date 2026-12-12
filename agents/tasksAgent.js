@@ -8,14 +8,20 @@
  *     {
  *       "заголовок": "...",
  *       "відповідальний": "..." | null,
- *       "дедлайн": "..." | null,
+ *       "дедлайн": "15 грудня 2026" | null,
+ *       "дедлайн_iso": "2026-12-15" | null,
  *       "зміст": "..."
  *     }
  *   ]
  * }
  */
 
-async function runTasksAgent(summaryText, { openai, model }) {
+const {
+  normalizeDeadlineFields,
+  todayContext,
+} = require('../services/deadlineResolve');
+
+async function runTasksAgent(summaryText, { openai, model, now } = {}) {
   if (!openai) {
     throw new Error('OPENAI_API_KEY is missing — tasks agent cannot run');
   }
@@ -24,6 +30,9 @@ async function runTasksAgent(summaryText, { openai, model }) {
   if (!content) {
     throw new Error('Tasks agent отримав порожній зміст розмови');
   }
+
+  const referenceNow = now || new Date();
+  const today = todayContext(referenceNow);
 
   const completion = await openai.chat.completions.create({
     model,
@@ -35,14 +44,21 @@ async function runTasksAgent(summaryText, { openai, model }) {
         content: [
           'Ти агент, який витягує задачі зі змісту однієї розмови/протоколу.',
           'Працюй лише з наданим текстом. Не вигадуй фактів.',
+          `Сьогодні: ${today.display} (${today.weekday}), ISO ${today.iso}.`,
+          'Дедлайни ЗАВЖДИ повертай як конкретну календарну дату:',
+          '- «до п’ятниці» / «у п’ятницю» → найближча п’ятниця (число + місяць + рік);',
+          '- «завтра», «через 3 дні», «наступного понеділка» → конкретна дата;',
+          '- «15 грудня» без року → поточний рік;',
+          '- у "дедлайн" пиши українською: «15 грудня 2026»;',
+          '- у "дедлайн_iso" пиши YYYY-MM-DD.',
           'Поверни ТІЛЬКИ валідний JSON такого вигляду:',
           '{',
           '  "tasks": [',
           '    {',
           '      "заголовок": "коротка назва задачі",',
           '      "відповідальний": "ім\'я учасника або null",',
-          '      "дедлайн": "строк як у тексті або null",',
-          '      "дедлайн_iso": "YYYY-MM-DD або null, якщо дату можна вивести",',
+          '      "дедлайн": "15 грудня 2026 або null",',
+          '      "дедлайн_iso": "YYYY-MM-DD або null",',
           '      "зміст": "деталі задачі українською"',
           '    }',
           '  ]',
@@ -70,20 +86,26 @@ async function runTasksAgent(summaryText, { openai, model }) {
     throw new Error(`Tasks agent: невалідний JSON від моделі (${error.message})`);
   }
 
-  return { tasks: normalizeTasks(parsed.tasks) };
+  return { tasks: normalizeTasks(parsed.tasks, { now: referenceNow }) };
 }
 
-function normalizeTasks(tasks) {
+function normalizeTasks(tasks, options = {}) {
   if (!Array.isArray(tasks)) return [];
 
   return tasks
     .map((task) => {
       const item = task && typeof task === 'object' ? task : {};
+      const deadline = normalizeDeadlineFields(
+        item.дедлайн ?? item.deadline,
+        item.дедлайн_iso ?? item.deadline_iso,
+        options,
+      );
+
       return {
         заголовок: String(item.заголовок || item.title || '').trim(),
         відповідальний: normalizeNullable(item.відповідальний ?? item.assignee),
-        дедлайн: normalizeNullable(item.дедлайн ?? item.deadline),
-        дедлайн_iso: normalizeNullable(item.дедлайн_iso ?? item.deadline_iso),
+        дедлайн: deadline.дедлайн,
+        дедлайн_iso: deadline.дедлайн_iso,
         зміст: String(item.зміст || item.content || item.description || '').trim(),
       };
     })

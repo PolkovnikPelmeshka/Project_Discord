@@ -3,6 +3,8 @@
  * Для кожної задачі створюється картка з описом, дедлайном, міткою і відповідальним.
  */
 
+const { resolveDeadline } = require('./deadlineResolve');
+
 const COVER_COLORS = [
   'blue',
   'green',
@@ -278,45 +280,10 @@ function normalizePersonName(value) {
 }
 
 function resolveDueDate(value) {
-  if (!value) return null;
-  const text = String(value).trim();
-  if (!text) return null;
-
-  // "15 грудня 2026" / "15 декабря 2026"
-  const uk = text.match(
-    /(\d{1,2})\s+(січня|лютого|березня|квітня|травня|червня|липня|серпня|вересня|жовтня|листопада|грудня)\s+(\d{4})/i,
-  );
-  if (uk) {
-    const months = {
-      січня: 0,
-      лютого: 1,
-      березня: 2,
-      квітня: 3,
-      травня: 4,
-      червня: 5,
-      липня: 6,
-      серпня: 7,
-      вересня: 8,
-      жовтня: 9,
-      листопада: 10,
-      грудня: 11,
-    };
-    const day = Number(uk[1]);
-    const month = months[uk[2].toLowerCase()];
-    const year = Number(uk[3]);
-    if (month !== undefined) {
-      return new Date(Date.UTC(year, month, day, 12, 0, 0)).toISOString();
-    }
-  }
-
-  if (/^\d{4}-\d{2}-\d{2}/.test(text)) {
-    const date = new Date(text);
-    if (!Number.isNaN(date.getTime())) return date.toISOString();
-  }
-
-  const parsed = Date.parse(text);
-  if (!Number.isNaN(parsed)) return new Date(parsed).toISOString();
-  return null;
+  const resolved = resolveDeadline(value);
+  if (!resolved?.iso) return null;
+  // Полудень UTC, щоб Trello не зсунув день назад для EU.
+  return `${resolved.iso}T12:00:00.000Z`;
 }
 
 async function createTrelloCard(

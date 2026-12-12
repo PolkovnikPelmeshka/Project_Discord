@@ -2,6 +2,9 @@
  * Після пушу в Trello — особисті DM кожному відповідальному зі своїми задачами.
  */
 
+const fs = require('fs');
+const path = require('path');
+const { AttachmentBuilder } = require('discord.js');
 const { buildPersonalTasksEmbed } = require('./discordEmbeds');
 
 /**
@@ -11,6 +14,7 @@ const { buildPersonalTasksEmbed } = require('./discordEmbeds');
  *   sent: Array<{assignee: string, userId: string, tasks: number}>,
  *   unmatched: string[],
  *   failed: Array<{assignee: string, reason: string}>,
+ *   transcriptAttached: boolean,
  * }}
  */
 async function notifyAssigneesByDm({
@@ -20,11 +24,13 @@ async function notifyAssigneesByDm({
   boardName,
   listName,
   preferredMembers = [],
+  transcriptPath = null,
 }) {
   const result = {
     sent: [],
     unmatched: [],
     failed: [],
+    transcriptAttached: false,
   };
 
   if (!guild?.members) {
@@ -40,6 +46,8 @@ async function notifyAssigneesByDm({
 
   const members = await fetchGuildMembers(guild);
   const preferred = await resolvePreferredMembers(guild, preferredMembers);
+  const canAttachTranscript =
+    Boolean(transcriptPath) && fs.existsSync(transcriptPath);
 
   for (const [assignee, items] of byAssignee.entries()) {
     const member =
@@ -55,13 +63,27 @@ async function notifyAssigneesByDm({
         assigneeName: member.displayName || assignee,
         boardName,
         listName,
+        hasTranscript: canAttachTranscript,
       });
-      await member.send({ embeds: [embed] });
+
+      const payload = { embeds: [embed] };
+      if (canAttachTranscript) {
+        payload.files = [
+          new AttachmentBuilder(transcriptPath, {
+            name: path.basename(transcriptPath) || 'transcript.txt',
+            description: 'Повний транскрипт розмови',
+          }),
+        ];
+        result.transcriptAttached = true;
+      }
+
+      await member.send(payload);
       result.sent.push({
         assignee,
         userId: member.id,
         displayName: member.displayName,
         tasks: items.length,
+        transcriptAttached: canAttachTranscript,
       });
     } catch (error) {
       result.failed.push({
@@ -184,6 +206,9 @@ function formatDmNotifyForDiscord(dmResult) {
         .map((item) => `<@${item.userId}> (${item.tasks})`)
         .join(', ')}`,
     );
+    if (dmResult.transcriptAttached) {
+      lines.push('📎 До кожного DM прикріплено повний транскрипт.');
+    }
   } else {
     lines.push('Надіслано: нікому');
   }
