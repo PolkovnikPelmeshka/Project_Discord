@@ -1,6 +1,8 @@
 /**
- * Агент Q&A по змісту останньої зустрічі.
- * Відповідає лише на основі наданого follow-up / транскрипту.
+ * Агент Q&A по змісту останньої зустрічі (/ask).
+ *
+ * Не шукає в інтернеті й не вигадує факти — лише summary + transcript
+ * з recordings/ (див. services/lastMeeting.js).
  */
 
 async function runAskAgent(question, meeting, { openai, model } = {}) {

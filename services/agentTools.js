@@ -1,6 +1,11 @@
 /**
  * Інструменти для Follow-up оркестратора (function calling).
- * Модель викликає їх сама; код лише виконує.
+ *
+ * Модель бачить TOOL_DEFINITIONS і сама вирішує, що викликати.
+ * executeAgentTool — єдиний entrypoint: валідація args → Trello/Discord API → лог у ctx.
+ *
+ * Важливо: тут немає бізнес-рішень «скільки карток» — це робить модель.
+ * Код лише безпечно виконує один виклик за раз.
  */
 
 const fs = require('fs');
@@ -76,6 +81,9 @@ const TOOL_DEFINITIONS = [
 ];
 
 /**
+ * Виконує один tool-call від моделі.
+ * @param {string} name — create_trello_card | send_discord_message
+ * @param {object} args — аргументи з JSON моделі
  * @param {object} ctx — спільний стан оркестратора (trello, guild, members, log…)
  */
 async function executeAgentTool(name, args, ctx) {

@@ -1,6 +1,8 @@
 /**
- * Агент історії зустрічей.
- * Збирає список минулих зустрічей і коротко структурує підсумки.
+ * Агент історії зустрічей (/history).
+ *
+ * listMeetings читає recordings/*.summary.txt;
+ * опційно LLM робить короткий огляд поверх уже зібраних preview.
  */
 
 const { listMeetings } = require('../services/lastMeeting');

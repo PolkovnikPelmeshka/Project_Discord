@@ -1,7 +1,11 @@
 /**
- * Підтвердження перед діями агента:
- * Discord-кнопки «Підтвердити» / «Скасувати»,
- * після confirm — оркестратор з function calling.
+ * Підтвердження перед діями агента.
+ *
+ * Показує кнопки «Підтвердити» / «Скасувати» і блокує awaitMessageComponent
+ * до кліку або таймауту. Лише після «Підтвердити» стартує
+ * followUpOrchestrator (function calling → Trello + DM).
+ *
+ * requesterId != null → кнопки може натиснути лише цей користувач.
  */
 
 const crypto = require('crypto');

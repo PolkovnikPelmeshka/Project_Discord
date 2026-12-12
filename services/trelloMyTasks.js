@@ -1,5 +1,11 @@
 /**
  * Відкриті картки Trello для Discord-користувача (/mytasks).
+ *
+ * Алгоритм:
+ *  1) prepareTrelloContext → дошка + members;
+ *  2) зібрати ніки викликача (displayName / username / globalName);
+ *  3) знайти відповідного Trello-member;
+ *  4) GET /members/{id}/cards?filter=open на цій дошці.
  */
 
 const { prepareTrelloContext } = require('./trelloTasks');

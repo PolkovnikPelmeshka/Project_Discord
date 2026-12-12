@@ -1,6 +1,12 @@
 /**
- * Follow-up оркестратор: модель сама викликає інструменти
- * create_trello_card / send_discord_message (function calling).
+ * Follow-up оркестратор (справжній агент з function calling).
+ *
+ * На відміну від tasksAgent (який лише повертає JSON), тут модель сама
+ * вирішує, які інструменти викликати:
+ *   - create_trello_card  → створити картку в Trello
+ *   - send_discord_message → надіслати DM учаснику
+ *
+ * Цикл: chat → tool_calls → виконати → результат назад у chat → … → фінальний текст.
  */
 
 const { prepareTrelloContext } = require('../services/trelloTasks');
@@ -9,8 +15,22 @@ const {
   executeAgentTool,
 } = require('../services/agentTools');
 
+/** Захист від нескінченного циклу tool-викликів. */
 const MAX_TOOL_ROUNDS = 12;
 
+/**
+ * Запускає оркестратор після підтвердження користувача в Discord.
+ *
+ * @param {object} options
+ * @param {import('openai')} options.openai
+ * @param {string} options.model
+ * @param {string} options.summary — follow-up / підсумок зустрічі
+ * @param {Array} [options.tasks] — підказка зі списком задач (від tasksAgent)
+ * @param {import('discord.js').Guild} options.guild
+ * @param {string|null} [options.transcriptPath]
+ * @param {Array<{userId: string}>} [options.preferredMembers] — спікери з voice
+ * @param {object} options.trelloConfig — ключі/дошка Trello
+ */
 async function runFollowUpOrchestrator({
   openai,
   model,
@@ -25,6 +45,7 @@ async function runFollowUpOrchestrator({
     throw new Error('OPENAI_API_KEY is missing — orchestrator cannot run');
   }
 
+  // Один раз резолвимо дошку/список/учасників — інструменти перевикористовують ctx.trello.
   const trello = await prepareTrelloContext(trelloConfig);
 
   const ctx = {
@@ -81,6 +102,7 @@ async function runFollowUpOrchestrator({
 
   let finalText = '';
 
+  // --- Agentic loop ---------------------------------------------------------
   for (let round = 0; round < MAX_TOOL_ROUNDS; round += 1) {
     const completion = await openai.chat.completions.create({
       model,
@@ -99,11 +121,13 @@ async function runFollowUpOrchestrator({
     messages.push(message);
 
     const toolCalls = message.tool_calls || [];
+    // Немає tool_calls → модель закінчила роботу (фінальний текст).
     if (!toolCalls.length) {
       finalText = String(message.content || '').trim();
       break;
     }
 
+    // Виконуємо кожен tool-call і повертаємо результат моделі як role: tool.
     for (const call of toolCalls) {
       const name = call.function?.name;
       let args = {};
@@ -130,7 +154,7 @@ async function runFollowUpOrchestrator({
     actions: ctx.actions,
     boardName: trello.boardName,
     listName: trello.listName,
-    // сумісність зі старим звітом Trello
+    // Формати, сумісні зі старими звітами / confirm-флоу.
     trelloResult: {
       created: ctx.createdCards,
       skipped: ctx.createdCards.length === 0,
@@ -148,7 +172,9 @@ async function runFollowUpOrchestrator({
         tasks: 1,
         transcriptAttached: item.transcriptAttached,
       })),
-      unmatched: ctx.failedDms.filter((f) => /не знайдено/i.test(f.reason)).map((f) => f.recipient),
+      unmatched: ctx.failedDms
+        .filter((f) => /не знайдено/i.test(f.reason))
+        .map((f) => f.recipient),
       failed: ctx.failedDms.map((f) => ({
         assignee: f.recipient,
         reason: f.reason,

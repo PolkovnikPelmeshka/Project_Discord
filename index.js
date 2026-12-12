@@ -12,11 +12,10 @@
  * 5) Перед діями агента — кнопки «Підтвердити / Скасувати» в Discord
  * 6) Після підтвердження оркестратор (function calling) сам викликає
  *    create_trello_card / send_discord_message
- * 7) /test — бере followup_test.txt → follow-up → JSON → Trello → DM (без голосу)
- * 8) /ask  — питання по змісту останньої зустрічі (ШІ відповідає з follow-up/транскрипту)
- * 9) /history — список минулих зустрічей із підсумками
- * 10) /mytasks — відкриті картки викликача в Trello
- * 11) Щодня — DM-нагадування за день до дедлайну картки в Trello
+ * 7) /ask  — питання по змісту останньої зустрічі (ШІ відповідає з follow-up/транскрипту)
+ * 8) /history — список минулих зустрічей із підсумками
+ * 9) /mytasks — відкриті картки викликача в Trello
+ * 10) Щодня — DM-нагадування за день до дедлайну картки в Trello
  *
  * Секрети (DISCORD_TOKEN, OPENAI_API_KEY, TRELLO_API_KEY, TRELLO_TOKEN,
  * TRELLO_BOARD_ID / TRELLO_LIST_ID) читаються з файлу .env.
@@ -95,8 +94,6 @@ const trelloListId = process.env.TRELLO_LIST_ID || '';
 const TRELLO_API_BASE = 'https://api.trello.com/1';
 // Папка, куди зберігаємо WAV, транскрипти (.txt) і підсумки (.summary.txt).
 const RECORDINGS_DIR = path.join(__dirname, 'recordings');
-// Тестова розмова для /test.
-const FOLLOWUP_TEST_FILE = path.join(__dirname, 'followup_test.txt');
 // Автопідключення до voice, коли людей (не ботів) ≥ цього числа.
 const AUTO_JOIN_MIN_HUMANS = Math.max(
   2,
@@ -178,11 +175,6 @@ const commands = [
   new SlashCommandBuilder()
     .setName('check')
     .setDescription('Показує всі твої дошки в Trello')
-    .toJSON(),
-  // Тест без голосу: followup_test.txt → follow-up → JSON → Trello.
-  new SlashCommandBuilder()
-    .setName('test')
-    .setDescription('Тест: followup_test.txt → follow-up → JSON → Trello')
     .toJSON(),
   // Питання по останній зустрічі (без опцій — питання в модалці).
   new SlashCommandBuilder()
@@ -327,12 +319,6 @@ client.on(Events.InteractionCreate, async (interaction) => {
       return;
     }
 
-    // /test — followup_test.txt → follow-up → JSON → Trello.
-    if (interaction.commandName === 'test') {
-      await handleTest(interaction);
-      return;
-    }
-
     // /ask — відкриває модалку з питанням (без параметрів slash).
     if (interaction.commandName === 'ask') {
       await handleAsk(interaction);
@@ -367,139 +353,6 @@ client.on(Events.InteractionCreate, async (interaction) => {
     }
   }
 });
-
-/**
- * /test — без голосу:
- * 1) читає followup_test.txt
- * 2) робить follow-up зміст
- * 3) агент задач → JSON
- * 4) створює картки в Trello
- */
-async function handleTest(interaction) {
-  await interaction.deferReply();
-
-  if (!fs.existsSync(FOLLOWUP_TEST_FILE)) {
-    await interaction.editReply(
-      `Не знайдено файл \`${path.basename(FOLLOWUP_TEST_FILE)}\` у корені проєкту.`,
-    );
-    return;
-  }
-
-  const conversationText = fs.readFileSync(FOLLOWUP_TEST_FILE, 'utf8').trim();
-  if (!conversationText) {
-    await interaction.editReply('`followup_test.txt` порожній.');
-    return;
-  }
-
-  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-  const outBase = path.join(RECORDINGS_DIR, `test-followup-${stamp}`);
-  const files = [];
-
-  try {
-    await interaction.editReply('Читаю `followup_test.txt` і роблю follow-up...');
-
-    const transcriptPath = `${outBase}.transcript.txt`;
-    fs.writeFileSync(transcriptPath, conversationText, 'utf8');
-    files.push(transcriptPath);
-
-    const summary = await summarizeMeeting(conversationText);
-    const summaryPath = `${outBase}.summary.txt`;
-    fs.writeFileSync(summaryPath, summary, 'utf8');
-    files.push(summaryPath);
-
-    await sendEmbedMessage(
-      interaction.channel,
-      buildFollowUpEmbed(summary, {
-        title: '📋 Follow-up (тест)',
-        footer: 'джерело: followup_test.txt',
-      }),
-    );
-
-    await interaction.editReply('Follow-up готовий. Витягую задачі в JSON...');
-
-    const tasksPayload = await runTasksAgent(summary, {
-      openai,
-      model: TASKS_MODEL,
-    });
-    const tasksJson = JSON.stringify(tasksPayload, null, 2);
-    const tasksPath = `${outBase}.tasks.json`;
-    fs.writeFileSync(tasksPath, tasksJson, 'utf8');
-    // JSON лишаємо на диску, у Discord не відправляємо.
-
-    await sendEmbedMessage(
-      interaction.channel,
-      buildTasksEmbed(tasksPayload.tasks),
-    );
-
-    if (!tasksPayload.tasks.length) {
-      await interaction.editReply({
-        content: 'Follow-up і JSON готові, але задач не знайдено — у Trello нічого не створювалось.',
-        files,
-      });
-      return;
-    }
-
-    if (!trelloApiKey || !trelloToken) {
-      await interaction.editReply({
-        content:
-          'Follow-up і JSON готові, але Trello не налаштовано (`TRELLO_API_KEY` / `TRELLO_TOKEN`).',
-        files,
-      });
-      return;
-    }
-
-    await interaction.editReply(
-      'Задачі готові. Підтверди створення карток у Trello кнопками нижче...',
-    );
-
-    const pushResult = await confirmAndPushTasksToTrello({
-      channel: interaction.channel,
-      tasks: tasksPayload.tasks,
-      guild: interaction.guild,
-      transcriptPath,
-      requesterId: interaction.user.id,
-      includeTasksEmbed: false,
-      openai,
-      model: TASKS_MODEL,
-      summary,
-      trelloConfig: {
-        apiKey: trelloApiKey,
-        token: trelloToken,
-        apiBase: TRELLO_API_BASE,
-        boardId: trelloBoardId,
-        listId: trelloListId,
-      },
-    });
-
-    if (pushResult.trelloResult) {
-      const trelloPath = `${outBase}.trello.json`;
-      fs.writeFileSync(trelloPath, JSON.stringify(pushResult.trelloResult, null, 2), 'utf8');
-      files.push(trelloPath);
-    }
-
-    const statusLine =
-      pushResult.status === 'confirmed'
-        ? `Trello: створено ${pushResult.trelloResult?.created?.length || 0} карток` +
-          (pushResult.dmResult?.sent?.length
-            ? `, DM: ${pushResult.dmResult.sent.length}`
-            : '')
-        : pushResult.status === 'cancelled'
-          ? 'Trello: скасовано'
-          : pushResult.status === 'timeout'
-            ? 'Trello: час підтвердження вийшов'
-            : `Trello: ${pushResult.error || 'помилка'}`;
-
-    await interaction.editReply({
-      content: `Тест завершено: \`followup_test.txt\` → follow-up → JSON → ${statusLine}.`,
-      files,
-    });
-  } catch (error) {
-    console.error('/test failed:', error);
-    await interaction.editReply(
-      `Тест не вдався: ${error.message || 'невідома помилка'}`,
-    );
-  }
-}
 
 /**
  * /history — агент історії: список минулих зустрічей з підсумками.
@@ -548,7 +401,8 @@ async function handleHistory(interaction) {
 }
 
 /**
- * /ask — відкриває модалку (без параметра в slash-команді).
+ * /ask — без параметрів slash: одразу showModal з полем питання.
+ * Відповідь обробляє handleAskModal після submit.
  */
 async function handleAsk(interaction) {
   if (!openai) {
@@ -604,7 +458,7 @@ async function handleAskModal(interaction) {
 
   if (!meeting) {
     await interaction.editReply(
-      'Ще немає збереженої зустрічі. Зроби запис (/join → /stop), авто-join або /test.',
+      'Ще немає збереженої зустрічі. Зроби запис (/join → /stop) або дочекайся авто-join.',
     );
     return;
   }
@@ -635,7 +489,8 @@ async function handleAskModal(interaction) {
 }
 
 /**
- * /mytasks — відкриті картки Trello для того, хто викликав команду.
+ * /mytasks — ephemeral список відкритих карток Trello для викликача.
+ * Матчинг Discord-ніка ↔ Trello member на налаштованій дошці.
  */
 async function handleMyTasks(interaction) {
   if (!trelloApiKey || !trelloToken) {

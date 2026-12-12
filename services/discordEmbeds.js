@@ -302,7 +302,7 @@ function buildHistoryEmbeds(meetings, options = {}) {
       new EmbedBuilder()
         .setColor(COLORS.followUp)
         .setTitle('🗂 Історія зустрічей')
-        .setDescription('Збережених зустрічей ще немає. Зроби запис або `/test`.')
+        .setDescription('Збережених зустрічей ще немає. Зроби запис (/join → /stop).')
         .setTimestamp(),
     ];
   }
