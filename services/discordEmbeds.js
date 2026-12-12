@@ -290,6 +290,75 @@ function buildAskEmbed({
   return embed;
 }
 
+/**
+ * Список минулих зустрічей для /history.
+ * Повертає масив embed-ів (по кілька зустрічей у кожному).
+ */
+function buildHistoryEmbeds(meetings, options = {}) {
+  const { limitShown = meetings.length } = options;
+
+  if (!meetings?.length) {
+    return [
+      new EmbedBuilder()
+        .setColor(COLORS.followUp)
+        .setTitle('🗂 Історія зустрічей')
+        .setDescription('Збережених зустрічей ще немає. Зроби запис або `/test`.')
+        .setTimestamp(),
+    ];
+  }
+
+  const embeds = [];
+  const chunkSize = 8;
+
+  for (let offset = 0; offset < meetings.length; offset += chunkSize) {
+    const chunk = meetings.slice(offset, offset + chunkSize);
+    const embed = new EmbedBuilder()
+      .setColor(COLORS.followUp)
+      .setTimestamp();
+
+    if (offset === 0) {
+      embed
+        .setTitle('🗂 Історія зустрічей')
+        .setDescription(
+          `Останні **${limitShown}** зустрічі з підсумками (новіші зверху).`,
+        );
+    } else {
+      embed.setTitle(`🗂 Історія зустрічей (${offset + 1}–${offset + chunk.length})`);
+    }
+
+    for (const [index, meeting] of chunk.entries()) {
+      const n = offset + index + 1;
+      const when = formatHistoryWhen(meeting.when);
+      const source =
+        meeting.source === 'test'
+          ? 'тест'
+          : meeting.source === 'recording'
+            ? 'голос'
+            : 'файл';
+      const name = `${n}. ${truncate(meeting.title || 'Зустріч', 200)}`.slice(0, 256);
+      const value = [
+        `🕒 ${when} · ${source}`,
+        `📝 ${truncate(meeting.preview || 'Немає підсумку', 850)}`,
+        meeting.id ? `\`${truncate(meeting.id, 60)}\`` : null,
+      ]
+        .filter(Boolean)
+        .join('\n');
+
+      embed.addFields({ name, value: truncate(value, 1024), inline: false });
+    }
+
+    embeds.push(embed);
+  }
+
+  return embeds;
+}
+
+function formatHistoryWhen(date) {
+  if (!(date instanceof Date) || Number.isNaN(date.getTime())) return 'без дати';
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${pad(date.getDate())}.${pad(date.getMonth() + 1)}.${date.getFullYear()} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
 module.exports = {
   COLORS,
   buildFollowUpEmbed,
@@ -298,4 +367,5 @@ module.exports = {
   buildTrelloErrorEmbed,
   buildPersonalTasksEmbed,
   buildAskEmbed,
+  buildHistoryEmbeds,
 };

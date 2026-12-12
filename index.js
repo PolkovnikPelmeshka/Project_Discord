@@ -5,14 +5,15 @@
  * 1) Авто-join — коли в voice ≥2 людей (не ботів), бот сам заходить і починає запис
  *    (або вручну /join)
  * 2) під час розмови аудіо зберігається в пам’яті окремими сегментами (по userId)
- * 3) /stop  — бот змішує сегменти в один WAV, робить STT з іменами, генерує підсумок ШІ
- *            і надсилає підсумок у текстовий канал
+ * 3) /stop  — бот змішує сегменти в один WAV, робить STT з іменами (довгі репліки
+ *            ріже на шматки під ліміт OpenAI), генерує підсумок ШІ в текстовий канал
  * 4) Агент задач (agents/tasksAgent.js) бере зміст і повертає JSON задач:
  *    заголовок, відповідальний, дедлайн, зміст
  * 5) JSON пушиться в Trello: картка на задачу з описом, дедлайном і учасником
  * 6) Кожен відповідальний отримує особистий DM зі своїми задачами
  * 7) /test — бере followup_test.txt → follow-up → JSON → Trello → DM (без голосу)
  * 8) /ask  — питання по змісту останньої зустрічі (ШІ відповідає з follow-up/транскрипту)
+ * 9) /history — список минулих зустрічей із підсумками
  *
  * Секрети (DISCORD_TOKEN, OPENAI_API_KEY, TRELLO_API_KEY, TRELLO_TOKEN,
  * TRELLO_BOARD_ID / TRELLO_LIST_ID) читаються з файлу .env.
@@ -47,6 +48,7 @@ const {
   buildTrelloUploadEmbed,
   buildTrelloErrorEmbed,
   buildAskEmbed,
+  buildHistoryEmbeds,
 } = require('./services/discordEmbeds');
 
 // Голосовий шар Discord:
@@ -70,6 +72,7 @@ const { toFile } = require('openai');
 // Агент задач: зміст розмови → JSON список задач.
 const { runTasksAgent } = require('./agents/tasksAgent');
 const { runAskAgent } = require('./agents/askAgent');
+const { runHistoryAgent } = require('./agents/historyAgent');
 const { uploadTasksToTrello } = require('./services/trelloTasks');
 const {
   notifyAssigneesByDm,
@@ -115,6 +118,10 @@ const BYTES_PER_MS = (SAMPLE_RATE * FRAME_BYTES) / 1000;
 
 // Ліміт Discord на довжину повідомлення ~2000 символів; беремо запас.
 const DISCORD_MESSAGE_LIMIT = 1900;
+// OpenAI audio transcription ≈ 25 МБ на файл; беремо запас під WAV-заголовок і multipart.
+const OPENAI_STT_MAX_BYTES = Number(process.env.OPENAI_STT_MAX_BYTES || 20 * 1024 * 1024);
+// При нарізці довгої репліки шукаємо тишу в цьому вікні від кінця шматка.
+const STT_SPLIT_LOOKBACK_MS = 2_000;
 // Занадто короткі сегменти (<250 мс) часто шум/клік — їх не транскрайбимо.
 const MIN_SEGMENT_MS = 250;
 // Якщо той самий користувач знову заговорив протягом 1.5 с — зливаємо в одну репліку.
@@ -180,6 +187,11 @@ const commands = [
   new SlashCommandBuilder()
     .setName('ask')
     .setDescription('Питання по змісту останньої зустрічі')
+    .toJSON(),
+  // Історія збережених зустрічей.
+  new SlashCommandBuilder()
+    .setName('history')
+    .setDescription('Список минулих зустрічей з підсумками')
     .toJSON(),
 ];
 
@@ -305,6 +317,12 @@ client.on(Events.InteractionCreate, async (interaction) => {
     // /ask — відкриває модалку з питанням (без параметрів slash).
     if (interaction.commandName === 'ask') {
       await handleAsk(interaction);
+      return;
+    }
+
+    // /history — список минулих зустрічей з підсумками.
+    if (interaction.commandName === 'history') {
+      await handleHistory(interaction);
     }
   } catch (error) {
     // Будь-яка неперехоплена помилка в хендлері команди.
@@ -457,6 +475,52 @@ async function handleTest(interaction) {
     console.error('/test failed:', error);
     await interaction.editReply(
       `Тест не вдався: ${error.message || 'невідома помилка'}`,
+    );
+  }
+}
+
+/**
+ * /history — агент історії: список минулих зустрічей з підсумками.
+ */
+async function handleHistory(interaction) {
+  await interaction.deferReply();
+
+  try {
+    const { meetings, overview } = await runHistoryAgent(RECORDINGS_DIR, {
+      openai,
+      model: TASKS_MODEL,
+      guildId: interaction.guildId || null,
+      limit: 3,
+    });
+
+    if (!meetings.length) {
+      await interaction.editReply({
+        embeds: buildHistoryEmbeds([]),
+      });
+      return;
+    }
+
+    const embeds = buildHistoryEmbeds(meetings, { limitShown: meetings.length });
+    if (overview) {
+      embeds[0].setDescription(
+        [
+          embeds[0].data.description || '',
+          '',
+          '**Огляд агента:**',
+          overview.length > 900 ? `${overview.slice(0, 899)}…` : overview,
+        ]
+          .filter(Boolean)
+          .join('\n')
+          .slice(0, 4096),
+      );
+    }
+
+    // Discord: максимум 10 embed на повідомлення.
+    await interaction.editReply({ embeds: embeds.slice(0, 10) });
+  } catch (error) {
+    console.error('/history failed:', error);
+    await interaction.editReply(
+      `Не вдалося отримати історію: ${error.message || 'невідома помилка'}`,
     );
   }
 }
@@ -1471,18 +1535,121 @@ async function resolveSpeakerName(guild, userId, cache) {
 }
 
 /**
- * Відправляє один PCM-буфер у OpenAI gpt-transcribe і повертає текст.
- * Спочатку пакуємо PCM у WAV (API очікує аудіофайл з заголовком),
- * потім toFile робить з Buffer валідний upload.
+ * Відправляє PCM у OpenAI gpt-transcribe.
+ * Довгі репліки ріжемо на шматки під ліміт API (~25 МБ), тексти склеюємо.
  */
 async function transcribePcm(pcm) {
+  const chunks = splitPcmForStt(pcm, OPENAI_STT_MAX_BYTES);
+  if (chunks.length > 1) {
+    console.log(
+      `STT: splitting utterance into ${chunks.length} chunks` +
+        ` (${(pcm.length / (1024 * 1024)).toFixed(1)} MB PCM)`,
+    );
+  }
+
+  const parts = [];
+  for (let i = 0; i < chunks.length; i += 1) {
+    const text = await transcribePcmChunk(chunks[i], i);
+    if (text) parts.push(text);
+  }
+  return parts.join(' ').replace(/\s+/g, ' ').trim();
+}
+
+/**
+ * Один шматок PCM → WAV → gpt-transcribe.
+ */
+async function transcribePcmChunk(pcm, index = 0) {
   const wav = encodeWav(pcm, SAMPLE_RATE, CHANNELS);
-  const file = await toFile(wav, 'utterance.wav', { type: 'audio/wav' });
+  if (wav.length > 25 * 1024 * 1024) {
+    throw new Error(
+      `STT chunk #${index + 1} still too large for OpenAI (${(wav.length / (1024 * 1024)).toFixed(1)} MB)`,
+    );
+  }
+
+  const file = await toFile(wav, `utterance-${index + 1}.wav`, { type: 'audio/wav' });
   const transcription = await openai.audio.transcriptions.create({
     file,
     model: 'gpt-transcribe',
   });
   return (transcription.text || '').trim();
+}
+
+/**
+ * Ріже PCM на шматки, щоб WAV кожного ≤ maxWavBytes.
+ * Намагається різати по тиші в кінці вікна (до STT_SPLIT_LOOKBACK_MS).
+ */
+function splitPcmForStt(pcm, maxWavBytes = OPENAI_STT_MAX_BYTES) {
+  if (!pcm?.length) return [];
+
+  const headerBytes = 44;
+  let maxPcmBytes = Math.max(FRAME_BYTES, maxWavBytes - headerBytes);
+  maxPcmBytes = Math.floor(maxPcmBytes / FRAME_BYTES) * FRAME_BYTES;
+
+  if (pcm.length <= maxPcmBytes) return [pcm];
+
+  const lookbackBytes =
+    Math.floor((STT_SPLIT_LOOKBACK_MS * BYTES_PER_MS) / FRAME_BYTES) * FRAME_BYTES;
+  const chunks = [];
+  let offset = 0;
+
+  while (offset < pcm.length) {
+    let end = Math.min(offset + maxPcmBytes, pcm.length);
+
+    if (end < pcm.length) {
+      const windowStart = Math.max(offset + FRAME_BYTES, end - lookbackBytes);
+      const silenceCut = findSilenceSplitPoint(pcm, windowStart, end);
+      if (silenceCut && silenceCut > offset) {
+        end = silenceCut;
+      }
+      end = Math.floor(end / FRAME_BYTES) * FRAME_BYTES;
+      if (end <= offset) {
+        end = Math.min(offset + maxPcmBytes, pcm.length);
+        end = Math.floor(end / FRAME_BYTES) * FRAME_BYTES;
+      }
+    }
+
+    // Останній хвіст може бути невирівняний — беремо як є, encodeWav все одно прийме.
+    if (end >= pcm.length) {
+      chunks.push(pcm.subarray(offset));
+      break;
+    }
+
+    chunks.push(pcm.subarray(offset, end));
+    offset = end;
+  }
+
+  return chunks;
+}
+
+/**
+ * Шукає в [from, to) кадр з майже нульовою амплітудою — місце безпечного розрізу.
+ * Повертає байтовий offset кінця тихого кадру, або null.
+ */
+function findSilenceSplitPoint(pcm, from, to) {
+  const start = Math.floor(from / FRAME_BYTES) * FRAME_BYTES;
+  const end = Math.floor(to / FRAME_BYTES) * FRAME_BYTES;
+  if (end - start < FRAME_BYTES) return null;
+
+  // Поріг «тиші» для int16 (абсолютне значення семпла).
+  const silenceThreshold = 200;
+  let best = null;
+
+  for (let i = end - FRAME_BYTES; i >= start; i -= FRAME_BYTES) {
+    let loud = false;
+    for (let s = 0; s < CHANNELS; s += 1) {
+      const sample = pcm.readInt16LE(i + s * BYTES_PER_SAMPLE);
+      if (Math.abs(sample) > silenceThreshold) {
+        loud = true;
+        break;
+      }
+    }
+    if (!loud) {
+      best = i + FRAME_BYTES;
+      break;
+    }
+  }
+
+  return best;
 }
 
 /**
