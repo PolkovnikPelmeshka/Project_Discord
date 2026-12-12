@@ -40,13 +40,15 @@ async function runTasksAgent(summaryText, { openai, model }) {
           '  "tasks": [',
           '    {',
           '      "заголовок": "коротка назва задачі",',
-          '      "відповідальний": "ім\'я або null, якщо не сказано",',
+          '      "відповідальний": "ім\'я учасника або null",',
           '      "дедлайн": "строк як у тексті або null",',
+          '      "дедлайн_iso": "YYYY-MM-DD або null, якщо дату можна вивести",',
           '      "зміст": "деталі задачі українською"',
           '    }',
           '  ]',
           '}',
           'Якщо явних задач немає — поверни {"tasks":[]}.',
+          'Для кожної задачі зберігай відповідального учасника розмови.',
         ].join('\n'),
       },
       {
@@ -81,6 +83,7 @@ function normalizeTasks(tasks) {
         заголовок: String(item.заголовок || item.title || '').trim(),
         відповідальний: normalizeNullable(item.відповідальний ?? item.assignee),
         дедлайн: normalizeNullable(item.дедлайн ?? item.deadline),
+        дедлайн_iso: normalizeNullable(item.дедлайн_iso ?? item.deadline_iso),
         зміст: String(item.зміст || item.content || item.description || '').trim(),
       };
     })

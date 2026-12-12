@@ -8,9 +8,11 @@
  *            і надсилає підсумок у текстовий канал
  * 4) Агент задач (agents/tasksAgent.js) бере зміст і повертає JSON задач:
  *    заголовок, відповідальний, дедлайн, зміст
+ * 5) JSON пушиться в Trello: картка на задачу з описом, дедлайном і учасником
+ * 6) /test — бере followup_test.txt → follow-up → JSON → Trello (без голосу)
  *
- * Секрети (DISCORD_TOKEN, OPENAI_API_KEY, TRELLO_API_KEY, TRELLO_TOKEN)
- * читаються з файлу .env.
+ * Секрети (DISCORD_TOKEN, OPENAI_API_KEY, TRELLO_API_KEY, TRELLO_TOKEN,
+ * TRELLO_BOARD_ID / TRELLO_LIST_ID) читаються з файлу .env.
  */
 
 // Підвантажує змінні з .env у process.env (токен бота, ключ OpenAI тощо).
@@ -56,6 +58,10 @@ const {
   runTasksAgent,
   formatTasksForDiscord,
 } = require('./agents/tasksAgent');
+const {
+  uploadTasksToTrello,
+  formatTrelloUploadForDiscord,
+} = require('./services/trelloTasks');
 
 // --- Конфігурація з оточення та константи аудіо ---
 
@@ -66,9 +72,13 @@ const openaiApiKey = process.env.OPENAI_API_KEY;
 // Trello API для /check (список дошок).
 const trelloApiKey = process.env.TRELLO_API_KEY;
 const trelloToken = process.env.TRELLO_TOKEN;
+const trelloBoardId = process.env.TRELLO_BOARD_ID || '';
+const trelloListId = process.env.TRELLO_LIST_ID || '';
 const TRELLO_API_BASE = 'https://api.trello.com/1';
 // Папка, куди зберігаємо WAV, транскрипти (.txt) і підсумки (.summary.txt).
 const RECORDINGS_DIR = path.join(__dirname, 'recordings');
+// Тестова розмова для /test.
+const FOLLOWUP_TEST_FILE = path.join(__dirname, 'followup_test.txt');
 
 // Параметри аудіо Discord voice (стандарт для @discordjs/voice):
 // 48 kHz, стерео, 16-bit PCM little-endian.
@@ -137,6 +147,11 @@ const commands = [
   new SlashCommandBuilder()
     .setName('check')
     .setDescription('Показує всі твої дошки в Trello')
+    .toJSON(),
+  // Тест без голосу: followup_test.txt → follow-up → JSON → Trello.
+  new SlashCommandBuilder()
+    .setName('test')
+    .setDescription('Тест: followup_test.txt → follow-up → JSON → Trello')
     .toJSON(),
 ];
 
@@ -233,6 +248,12 @@ client.on(Events.InteractionCreate, async (interaction) => {
     // /check — усі відкриті дошки Trello.
     if (interaction.commandName === 'check') {
       await handleCheck(interaction);
+      return;
+    }
+
+    // /test — followup_test.txt → follow-up → JSON → Trello.
+    if (interaction.commandName === 'test') {
+      await handleTest(interaction);
     }
   } catch (error) {
     // Будь-яка неперехоплена помилка в хендлері команди.
@@ -252,6 +273,115 @@ client.on(Events.InteractionCreate, async (interaction) => {
     }
   }
 });
+
+/**
+ * /test — без голосу:
+ * 1) читає followup_test.txt
+ * 2) робить follow-up зміст
+ * 3) агент задач → JSON
+ * 4) створює картки в Trello
+ */
+async function handleTest(interaction) {
+  await interaction.deferReply();
+
+  if (!fs.existsSync(FOLLOWUP_TEST_FILE)) {
+    await interaction.editReply(
+      `Не знайдено файл \`${path.basename(FOLLOWUP_TEST_FILE)}\` у корені проєкту.`,
+    );
+    return;
+  }
+
+  const conversationText = fs.readFileSync(FOLLOWUP_TEST_FILE, 'utf8').trim();
+  if (!conversationText) {
+    await interaction.editReply('`followup_test.txt` порожній.');
+    return;
+  }
+
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const outBase = path.join(RECORDINGS_DIR, `test-followup-${stamp}`);
+  const files = [];
+
+  try {
+    await interaction.editReply('Читаю `followup_test.txt` і роблю follow-up...');
+
+    const summary = await summarizeMeeting(conversationText);
+    const summaryPath = `${outBase}.summary.txt`;
+    fs.writeFileSync(summaryPath, summary, 'utf8');
+    files.push(summaryPath);
+
+    await sendLongMessage(
+      interaction.channel,
+      `📋 **Follow-up (тест)**\n\n${summary}`,
+    );
+
+    await interaction.editReply('Follow-up готовий. Витягую задачі в JSON...');
+
+    const tasksPayload = await runTasksAgent(summary, {
+      openai,
+      model: TASKS_MODEL,
+    });
+    const tasksJson = JSON.stringify(tasksPayload, null, 2);
+    const tasksPath = `${outBase}.tasks.json`;
+    fs.writeFileSync(tasksPath, tasksJson, 'utf8');
+    files.push(tasksPath);
+
+    await sendLongMessage(interaction.channel, formatTasksForDiscord(tasksPayload.tasks));
+    await sendLongMessage(
+      interaction.channel,
+      `🧾 **JSON задач**\n\`\`\`json\n${tasksJson}\n\`\`\``,
+    );
+
+    if (!tasksPayload.tasks.length) {
+      await interaction.editReply({
+        content: 'Follow-up і JSON готові, але задач не знайдено — у Trello нічого не створювалось.',
+        files,
+      });
+      return;
+    }
+
+    if (!trelloApiKey || !trelloToken) {
+      await interaction.editReply({
+        content:
+          'Follow-up і JSON готові, але Trello не налаштовано (`TRELLO_API_KEY` / `TRELLO_TOKEN`).',
+        files,
+      });
+      return;
+    }
+
+    await interaction.editReply('Створюю картки в Trello...');
+
+    const trelloResult = await uploadTasksToTrello(tasksPayload.tasks, {
+      apiKey: trelloApiKey,
+      token: trelloToken,
+      apiBase: TRELLO_API_BASE,
+      boardId: trelloBoardId,
+      listId: trelloListId,
+    });
+
+    const trelloPath = `${outBase}.trello.json`;
+    fs.writeFileSync(trelloPath, JSON.stringify(trelloResult, null, 2), 'utf8');
+    files.push(trelloPath);
+
+    await sendLongMessage(
+      interaction.channel,
+      formatTrelloUploadForDiscord(trelloResult),
+    );
+
+    await interaction.editReply({
+      content:
+        `Тест завершено: \`followup_test.txt\` → follow-up → JSON → Trello` +
+        (trelloResult.created?.length
+          ? ` (${trelloResult.created.length} карток).`
+          : '.'),
+      files,
+    });
+  } catch (error) {
+    console.error('/test failed:', error);
+    await interaction.editReply(
+      `Тест не вдався: ${error.message || 'невідома помилка'}`,
+    );
+  }
+}
 
 /**
  * /check — список відкритих дошок Trello (лише тому, хто викликав).
@@ -485,6 +615,8 @@ async function handleStop(interaction) {
       summaryPosted: processed.summaryPosted,
       tasksError: processed.tasksError,
       tasksPosted: processed.tasksPosted,
+      trelloError: processed.trelloError,
+      trelloUploaded: processed.trelloUploaded,
       audioAttached: processed.files.includes(result.filePath),
     }),
   };
@@ -677,8 +809,10 @@ async function processTranscriptAndSummary({
   let sttError = null;
   let summaryError = null;
   let tasksError = null;
+  let trelloError = null;
   let summaryPosted = false;
   let tasksPosted = false;
+  let trelloUploaded = false;
 
   // --- Крок 1: Speech-to-Text з іменами ---
   try {
@@ -700,8 +834,10 @@ async function processTranscriptAndSummary({
       sttError,
       summaryError,
       tasksError,
+      trelloError,
       summaryPosted,
       tasksPosted,
+      trelloUploaded,
     };
   }
 
@@ -716,8 +852,10 @@ async function processTranscriptAndSummary({
       sttError,
       summaryError,
       tasksError,
+      trelloError,
       summaryPosted,
       tasksPosted,
+      trelloUploaded,
     };
   }
 
@@ -770,6 +908,50 @@ async function processTranscriptAndSummary({
         );
         tasksPosted = true;
       }
+
+      // --- Крок 4: JSON задач → картки Trello для учасників ---
+      if (tasksPayload.tasks.length && trelloApiKey && trelloToken) {
+        try {
+          if (textChannel) {
+            await textChannel.sendTyping?.().catch(() => {});
+          }
+
+          const trelloResult = await uploadTasksToTrello(tasksPayload.tasks, {
+            apiKey: trelloApiKey,
+            token: trelloToken,
+            apiBase: TRELLO_API_BASE,
+            boardId: trelloBoardId,
+            listId: trelloListId,
+          });
+
+          const trelloReportPath = filePath.replace(/\.wav$/i, '.trello.json');
+          fs.writeFileSync(
+            trelloReportPath,
+            JSON.stringify(trelloResult, null, 2),
+            'utf8',
+          );
+          files.push(trelloReportPath);
+          trelloUploaded = !trelloResult.skipped && trelloResult.created.length > 0;
+
+          if (textChannel?.isTextBased?.() || textChannel?.send) {
+            await sendLongMessage(
+              textChannel,
+              formatTrelloUploadForDiscord(trelloResult),
+            );
+          }
+        } catch (error) {
+          console.error('Trello upload failed:', error);
+          trelloError = error.message || 'невідома помилка';
+          if (textChannel?.isTextBased?.() || textChannel?.send) {
+            await sendLongMessage(
+              textChannel,
+              `📥 **Trello:** не вдалося створити картки — ${trelloError}`,
+            );
+          }
+        }
+      } else if (tasksPayload.tasks.length && (!trelloApiKey || !trelloToken)) {
+        trelloError = 'TRELLO_API_KEY / TRELLO_TOKEN відсутні';
+      }
     } catch (error) {
       console.error('Tasks agent failed:', error);
       tasksError = error.message || 'невідома помилка';
@@ -785,8 +967,10 @@ async function processTranscriptAndSummary({
     sttError,
     summaryError,
     tasksError,
+    trelloError,
     summaryPosted,
     tasksPosted,
+    trelloUploaded,
   };
 }
 
@@ -1013,6 +1197,8 @@ function buildStopReply({
   summaryPosted,
   tasksError,
   tasksPosted,
+  trelloError,
+  trelloUploaded,
   audioAttached,
 }) {
   const lines = [`Запис збережено: \`${path.basename(audioPath)}\``];
@@ -1042,6 +1228,12 @@ function buildStopReply({
     lines.push('Агент задач надіслав JSON (заголовок, відповідальний, дедлайн, зміст).');
   } else if (tasksError) {
     lines.push(`Агент задач не вдався: ${tasksError}`);
+  }
+
+  if (trelloUploaded) {
+    lines.push('Картки задач створено в Trello (опис + дедлайн + учасник).');
+  } else if (trelloError) {
+    lines.push(`Trello: ${trelloError}`);
   }
 
   lines.push('', '**Транскрипт (хто що сказав):**');
