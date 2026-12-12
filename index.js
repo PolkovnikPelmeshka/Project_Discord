@@ -16,6 +16,7 @@
  * 8) /ask  — питання по змісту останньої зустрічі (ШІ відповідає з follow-up/транскрипту)
  * 9) /history — список минулих зустрічей із підсумками
  * 10) /mytasks — відкриті картки викликача в Trello
+ * 11) Щодня — DM-нагадування за день до дедлайну картки в Trello
  *
  * Секрети (DISCORD_TOKEN, OPENAI_API_KEY, TRELLO_API_KEY, TRELLO_TOKEN,
  * TRELLO_BOARD_ID / TRELLO_LIST_ID) читаються з файлу .env.
@@ -53,6 +54,7 @@ const {
   buildMyTasksEmbed,
 } = require('./services/discordEmbeds');
 const { fetchMyOpenTrelloCards } = require('./services/trelloMyTasks');
+const { startDeadlineReminderScheduler } = require('./services/deadlineReminders');
 
 // Голосовий шар Discord:
 // - joinVoiceChannel — підключитись до voice
@@ -230,6 +232,19 @@ client.once(Events.ClientReady, async (readyClient) => {
   });
 
   console.log('Slash commands registered');
+
+  // Щоденні DM за день до дедлайну Trello.
+  startDeadlineReminderScheduler({
+    client: readyClient,
+    trelloConfig: {
+      apiKey: trelloApiKey,
+      token: trelloToken,
+      apiBase: TRELLO_API_BASE,
+      boardId: trelloBoardId,
+      listId: trelloListId,
+    },
+    statePath: path.join(__dirname, 'data', 'deadline-reminders.json'),
+  });
 });
 
 /**
