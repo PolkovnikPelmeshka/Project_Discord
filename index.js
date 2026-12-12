@@ -6,8 +6,11 @@
  * 2) під час розмови аудіо зберігається в пам’яті окремими сегментами (по userId)
  * 3) /stop  — бот змішує сегменти в один WAV, робить STT з іменами, генерує підсумок ШІ
  *            і надсилає підсумок у текстовий канал
+ * 4) Агент задач (agents/tasksAgent.js) бере зміст і повертає JSON задач:
+ *    заголовок, відповідальний, дедлайн, зміст
  *
- * Секрети (DISCORD_TOKEN, OPENAI_API_KEY) читаються з файлу .env.
+ * Секрети (DISCORD_TOKEN, OPENAI_API_KEY, TRELLO_API_KEY, TRELLO_TOKEN)
+ * читаються з файлу .env.
  */
 
 // Підвантажує змінні з .env у process.env (токен бота, ключ OpenAI тощо).
@@ -27,6 +30,7 @@ const {
   Routes,
   SlashCommandBuilder,
   ChannelType,
+  MessageFlags,
 } = require('discord.js');
 
 // Голосовий шар Discord:
@@ -47,6 +51,11 @@ const prism = require('prism-media');
 const OpenAI = require('openai');
 // toFile перетворює Buffer у File-like об’єкт для API транскрипції без тимчасових файлів.
 const { toFile } = require('openai');
+// Агент задач: зміст розмови → JSON список задач.
+const {
+  runTasksAgent,
+  formatTasksForDiscord,
+} = require('./agents/tasksAgent');
 
 // --- Конфігурація з оточення та константи аудіо ---
 
@@ -54,6 +63,10 @@ const { toFile } = require('openai');
 const token = process.env.DISCORD_TOKEN;
 // Ключ OpenAI для STT і генерації підсумку.
 const openaiApiKey = process.env.OPENAI_API_KEY;
+// Trello API для /check (список дошок).
+const trelloApiKey = process.env.TRELLO_API_KEY;
+const trelloToken = process.env.TRELLO_TOKEN;
+const TRELLO_API_BASE = 'https://api.trello.com/1';
 // Папка, куди зберігаємо WAV, транскрипти (.txt) і підсумки (.summary.txt).
 const RECORDINGS_DIR = path.join(__dirname, 'recordings');
 
@@ -75,6 +88,8 @@ const MIN_SEGMENT_MS = 250;
 const MERGE_GAP_MS = 1_500;
 // Модель для підсумку (можна перевизначити в .env через OPENAI_SUMMARY_MODEL).
 const SUMMARY_MODEL = process.env.OPENAI_SUMMARY_MODEL || 'gpt-4.1-mini';
+// Модель агента задач (за замовчуванням та сама, що й для підсумку).
+const TASKS_MODEL = process.env.OPENAI_TASKS_MODEL || SUMMARY_MODEL;
 
 // Без токена бот не має сенсу запускатись.
 if (!token) {
@@ -117,6 +132,11 @@ const commands = [
   new SlashCommandBuilder()
     .setName('stop')
     .setDescription('Зупиняє запис, робить STT, надсилає підсумок у канал і виходить')
+    .toJSON(),
+  // Список відкритих дошок Trello.
+  new SlashCommandBuilder()
+    .setName('check')
+    .setDescription('Показує всі твої дошки в Trello')
     .toJSON(),
 ];
 
@@ -207,6 +227,12 @@ client.on(Events.InteractionCreate, async (interaction) => {
     // /stop — кінець запису + STT + підсумок.
     if (interaction.commandName === 'stop') {
       await handleStop(interaction);
+      return;
+    }
+
+    // /check — усі відкриті дошки Trello.
+    if (interaction.commandName === 'check') {
+      await handleCheck(interaction);
     }
   } catch (error) {
     // Будь-яка неперехоплена помилка в хендлері команди.
@@ -214,12 +240,90 @@ client.on(Events.InteractionCreate, async (interaction) => {
     const message = 'Не вдалося виконати команду.';
     // Якщо вже відповіли/зробили defer — треба followUp, інакше звичайний reply.
     if (interaction.deferred || interaction.replied) {
-      await interaction.followUp({ content: message, ephemeral: true });
+      await interaction.followUp({
+        content: message,
+        flags: MessageFlags.Ephemeral,
+      });
     } else {
-      await interaction.reply({ content: message, ephemeral: true });
+      await interaction.reply({
+        content: message,
+        flags: MessageFlags.Ephemeral,
+      });
     }
   }
 });
+
+/**
+ * /check — список відкритих дошок Trello (лише тому, хто викликав).
+ */
+async function handleCheck(interaction) {
+  if (!trelloApiKey || !trelloToken) {
+    await interaction.reply({
+      content:
+        'Trello не налаштовано. Додай `TRELLO_API_KEY` і `TRELLO_TOKEN` у `.env`, потім перезапусти бота.',
+      flags: MessageFlags.Ephemeral,
+    });
+    return;
+  }
+
+  await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+
+  try {
+    const boards = await fetchTrelloBoards();
+
+    if (!boards.length) {
+      await interaction.editReply('У цьому акаунті Trello немає відкритих дошок.');
+      return;
+    }
+
+    const lines = boards.map((board, index) => {
+      const url = board.shortUrl || board.url;
+      return `${index + 1}. **${board.name}** — ${url}`;
+    });
+
+    const full = `Твої дошки в Trello (${boards.length}):\n${lines.join('\n')}`;
+    const chunks = splitDiscordMessage(full, DISCORD_MESSAGE_LIMIT);
+
+    await interaction.editReply(chunks[0]);
+    for (let i = 1; i < chunks.length; i++) {
+      await interaction.followUp({
+        content: chunks[i],
+        flags: MessageFlags.Ephemeral,
+      });
+    }
+  } catch (error) {
+    console.error('Trello /check failed:', error);
+    await interaction.editReply(
+      `Не вдалося отримати дошки Trello: ${error.message || 'невідома помилка'}`,
+    );
+  }
+}
+
+/**
+ * GET /members/me/boards — відкриті дошки поточного користувача Trello.
+ */
+async function fetchTrelloBoards() {
+  const params = new URLSearchParams({
+    key: trelloApiKey,
+    token: trelloToken,
+    filter: 'open',
+    fields: 'name,url,shortUrl,closed',
+  });
+
+  const response = await fetch(
+    `${TRELLO_API_BASE}/members/me/boards?${params.toString()}`,
+  );
+
+  if (!response.ok) {
+    const body = await response.text();
+    throw new Error(`Trello API ${response.status}: ${body.slice(0, 200)}`);
+  }
+
+  const boards = await response.json();
+  return boards
+    .filter((board) => !board.closed)
+    .sort((a, b) => a.name.localeCompare(b.name, 'uk'));
+}
 
 /**
  * /join — підключити бота до голосового каналу автора команди і почати запис.
@@ -379,6 +483,8 @@ async function handleStop(interaction) {
       sttError: processed.sttError,
       summaryError: processed.summaryError,
       summaryPosted: processed.summaryPosted,
+      tasksError: processed.tasksError,
+      tasksPosted: processed.tasksPosted,
       audioAttached: processed.files.includes(result.filePath),
     }),
   };
@@ -545,9 +651,10 @@ async function finalizeRecording(guildId, { destroyConnection }) {
 /**
  * Після збереження WAV:
  * 1) STT по кожному спікеру → текст з іменами
- * 2) LLM-підсумок (зміст / рішення / задачі)
- * 3) надсилання підсумку в текстовий канал
- * 4) підготовка списку файлів для вкладення у відповідь Discord
+ * 2) LLM-підсумок (зміст розмови)
+ * 3) Агент задач бере зміст → JSON задач
+ * 4) надсилання підсумку й задач у текстовий канал
+ * 5) підготовка списку файлів для вкладення у відповідь Discord
  */
 async function processTranscriptAndSummary({
   filePath,
@@ -566,9 +673,12 @@ async function processTranscriptAndSummary({
   let transcript = null;
   let transcriptPath = null;
   let summaryPath = null;
+  let tasksPath = null;
   let sttError = null;
   let summaryError = null;
+  let tasksError = null;
   let summaryPosted = false;
+  let tasksPosted = false;
 
   // --- Крок 1: Speech-to-Text з іменами ---
   try {
@@ -580,28 +690,50 @@ async function processTranscriptAndSummary({
   } catch (error) {
     console.error('STT failed:', error);
     sttError = error.message || 'невідома помилка';
-    // Без транскрипту підсумок робити немає сенсу.
-    return { files, transcript, transcriptPath, summaryPath, sttError, summaryError, summaryPosted };
+    // Без транскрипту підсумок / агент задач не мають сенсу.
+    return {
+      files,
+      transcript,
+      transcriptPath,
+      summaryPath,
+      tasksPath,
+      sttError,
+      summaryError,
+      tasksError,
+      summaryPosted,
+      tasksPosted,
+    };
   }
 
   // Порожній транскрипт (лише шум/тиша) — теж без підсумку.
   if (!transcript) {
-    return { files, transcript, transcriptPath, summaryPath, sttError, summaryError, summaryPosted };
+    return {
+      files,
+      transcript,
+      transcriptPath,
+      summaryPath,
+      tasksPath,
+      sttError,
+      summaryError,
+      tasksError,
+      summaryPosted,
+      tasksPosted,
+    };
   }
 
-  // --- Крок 2: Підсумок зустрічі через LLM ---
+  let summary = null;
+
+  // --- Крок 2: Підсумок зустрічі через LLM (текст змісту) ---
   try {
-    // Індикатор "бот друкує..." у каналі (необов’язково, просто UX).
     if (textChannel) {
       await textChannel.sendTyping?.().catch(() => {});
     }
 
-    const summary = await summarizeMeeting(transcript);
+    summary = await summarizeMeeting(transcript);
     summaryPath = filePath.replace(/\.wav$/i, '.summary.txt');
     fs.writeFileSync(summaryPath, summary, 'utf8');
     files.push(summaryPath);
 
-    // Надсилаємо підсумок окремими повідомленнями в канал (не лише в reply на /stop).
     if (textChannel?.isTextBased?.() || textChannel?.send) {
       await sendLongMessage(
         textChannel,
@@ -614,7 +746,48 @@ async function processTranscriptAndSummary({
     summaryError = error.message || 'невідома помилка';
   }
 
-  return { files, transcript, transcriptPath, summaryPath, sttError, summaryError, summaryPosted };
+  // --- Крок 3: Агент задач — зміст → JSON задач ---
+  if (summary) {
+    try {
+      if (textChannel) {
+        await textChannel.sendTyping?.().catch(() => {});
+      }
+
+      const tasksPayload = await runTasksAgent(summary, {
+        openai,
+        model: TASKS_MODEL,
+      });
+      const tasksJson = JSON.stringify(tasksPayload, null, 2);
+      tasksPath = filePath.replace(/\.wav$/i, '.tasks.json');
+      fs.writeFileSync(tasksPath, tasksJson, 'utf8');
+      files.push(tasksPath);
+
+      if (textChannel?.isTextBased?.() || textChannel?.send) {
+        await sendLongMessage(textChannel, formatTasksForDiscord(tasksPayload.tasks));
+        await sendLongMessage(
+          textChannel,
+          `🧾 **JSON задач**\n\`\`\`json\n${tasksJson}\n\`\`\``,
+        );
+        tasksPosted = true;
+      }
+    } catch (error) {
+      console.error('Tasks agent failed:', error);
+      tasksError = error.message || 'невідома помилка';
+    }
+  }
+
+  return {
+    files,
+    transcript,
+    transcriptPath,
+    summaryPath,
+    tasksPath,
+    sttError,
+    summaryError,
+    tasksError,
+    summaryPosted,
+    tasksPosted,
+  };
 }
 
 /**
@@ -838,6 +1011,8 @@ function buildStopReply({
   sttError,
   summaryError,
   summaryPosted,
+  tasksError,
+  tasksPosted,
   audioAttached,
 }) {
   const lines = [`Запис збережено: \`${path.basename(audioPath)}\``];
@@ -858,9 +1033,15 @@ function buildStopReply({
   }
 
   if (summaryPosted) {
-    lines.push('Підсумок (зміст, рішення, задачі) надіслано в канал.');
+    lines.push('Підсумок (зміст розмови) надіслано в канал.');
   } else if (summaryError) {
     lines.push(`Підсумок не вдався: ${summaryError}`);
+  }
+
+  if (tasksPosted) {
+    lines.push('Агент задач надіслав JSON (заголовок, відповідальний, дедлайн, зміст).');
+  } else if (tasksError) {
+    lines.push(`Агент задач не вдався: ${tasksError}`);
   }
 
   lines.push('', '**Транскрипт (хто що сказав):**');
