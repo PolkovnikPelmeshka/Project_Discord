@@ -9,8 +9,8 @@
  *            ріже на шматки під ліміт OpenAI), генерує підсумок ШІ в текстовий канал
  * 4) Агент задач (agents/tasksAgent.js) бере зміст і повертає JSON задач:
  *    заголовок, відповідальний, дедлайн, зміст
- * 5) JSON пушиться в Trello: картка на задачу з описом, дедлайном і учасником
- * 6) Кожен відповідальний отримує особистий DM зі своїми задачами
+ * 5) Перед Trello — кнопки «Підтвердити / Скасувати» в Discord
+ * 6) Після підтвердження: картки в Trello + особисті DM відповідальним
  * 7) /test — бере followup_test.txt → follow-up → JSON → Trello → DM (без голосу)
  * 8) /ask  — питання по змісту останньої зустрічі (ШІ відповідає з follow-up/транскрипту)
  * 9) /history — список минулих зустрічей із підсумками
@@ -45,7 +45,6 @@ const {
 const {
   buildFollowUpEmbed,
   buildTasksEmbed,
-  buildTrelloUploadEmbed,
   buildTrelloErrorEmbed,
   buildAskEmbed,
   buildHistoryEmbeds,
@@ -73,11 +72,7 @@ const { toFile } = require('openai');
 const { runTasksAgent } = require('./agents/tasksAgent');
 const { runAskAgent } = require('./agents/askAgent');
 const { runHistoryAgent } = require('./agents/historyAgent');
-const { uploadTasksToTrello } = require('./services/trelloTasks');
-const {
-  notifyAssigneesByDm,
-  formatDmNotifyForDiscord,
-} = require('./services/taskDmNotify');
+const { confirmAndPushTasksToTrello } = require('./services/trelloConfirm');
 const { findLatestMeeting } = require('./services/lastMeeting');
 
 // --- Конфігурація з оточення та константи аудіо ---
@@ -427,48 +422,46 @@ async function handleTest(interaction) {
       return;
     }
 
-    await interaction.editReply('Створюю картки в Trello...');
-
-    const trelloResult = await uploadTasksToTrello(tasksPayload.tasks, {
-      apiKey: trelloApiKey,
-      token: trelloToken,
-      apiBase: TRELLO_API_BASE,
-      boardId: trelloBoardId,
-      listId: trelloListId,
-    });
-
-    const trelloPath = `${outBase}.trello.json`;
-    fs.writeFileSync(trelloPath, JSON.stringify(trelloResult, null, 2), 'utf8');
-    files.push(trelloPath);
-
-    await sendEmbedMessage(
-      interaction.channel,
-      buildTrelloUploadEmbed(trelloResult),
+    await interaction.editReply(
+      'Задачі готові. Підтверди створення карток у Trello кнопками нижче...',
     );
 
-    await interaction.editReply('Картки в Trello готові. Надсилаю особисті DM...');
-
-    const dmResult = await notifyAssigneesByDm({
-      guild: interaction.guild,
+    const pushResult = await confirmAndPushTasksToTrello({
+      channel: interaction.channel,
       tasks: tasksPayload.tasks,
-      trelloCreated: trelloResult.created,
-      boardName: trelloResult.boardName,
-      listName: trelloResult.listName,
+      guild: interaction.guild,
       transcriptPath,
+      requesterId: interaction.user.id,
+      includeTasksEmbed: false,
+      trelloConfig: {
+        apiKey: trelloApiKey,
+        token: trelloToken,
+        apiBase: TRELLO_API_BASE,
+        boardId: trelloBoardId,
+        listId: trelloListId,
+      },
     });
 
-    const dmReport = formatDmNotifyForDiscord(dmResult);
-    if (dmReport) {
-      await sendLongMessage(interaction.channel, dmReport);
+    if (pushResult.trelloResult) {
+      const trelloPath = `${outBase}.trello.json`;
+      fs.writeFileSync(trelloPath, JSON.stringify(pushResult.trelloResult, null, 2), 'utf8');
+      files.push(trelloPath);
     }
 
+    const statusLine =
+      pushResult.status === 'confirmed'
+        ? `Trello: створено ${pushResult.trelloResult?.created?.length || 0} карток` +
+          (pushResult.dmResult?.sent?.length
+            ? `, DM: ${pushResult.dmResult.sent.length}`
+            : '')
+        : pushResult.status === 'cancelled'
+          ? 'Trello: скасовано'
+          : pushResult.status === 'timeout'
+            ? 'Trello: час підтвердження вийшов'
+            : `Trello: ${pushResult.error || 'помилка'}`;
+
     await interaction.editReply({
-      content:
-        `Тест завершено: \`followup_test.txt\` → follow-up → JSON → Trello` +
-        (trelloResult.created?.length
-          ? ` (${trelloResult.created.length} карток)`
-          : '') +
-        (dmResult.sent?.length ? ` → DM (${dmResult.sent.length}).` : '.'),
+      content: `Тест завершено: \`followup_test.txt\` → follow-up → JSON → ${statusLine}.`,
       files,
     });
   } catch (error) {
@@ -1241,75 +1234,65 @@ async function processTranscriptAndSummary({
         tasksPosted = true;
       }
 
-      // --- Крок 4: JSON задач → картки Trello для учасників ---
+      // --- Крок 4: підтвердження → Trello → DM ---
       if (tasksPayload.tasks.length && trelloApiKey && trelloToken) {
-        try {
-          if (textChannel) {
-            await textChannel.sendTyping?.().catch(() => {});
-          }
-
-          const trelloResult = await uploadTasksToTrello(tasksPayload.tasks, {
-            apiKey: trelloApiKey,
-            token: trelloToken,
-            apiBase: TRELLO_API_BASE,
-            boardId: trelloBoardId,
-            listId: trelloListId,
-          });
-
-          const trelloReportPath = filePath.replace(/\.wav$/i, '.trello.json');
-          fs.writeFileSync(
-            trelloReportPath,
-            JSON.stringify(trelloResult, null, 2),
-            'utf8',
-          );
-          files.push(trelloReportPath);
-          trelloUploaded = !trelloResult.skipped && trelloResult.created.length > 0;
-
-          if (textChannel?.isTextBased?.() || textChannel?.send) {
-            await sendEmbedMessage(
-              textChannel,
-              buildTrelloUploadEmbed(trelloResult),
-            );
-          }
-
-          // --- Крок 5: особисті DM кожному відповідальному ---
+        if (!(textChannel?.isTextBased?.() || textChannel?.send)) {
+          trelloError = 'Немає текстового каналу для підтвердження Trello';
+        } else {
           try {
             const preferredMembers = [
               ...new Set((segments || []).map((segment) => segment.userId).filter(Boolean)),
             ].map((userId) => ({ userId }));
 
-            const dmResult = await notifyAssigneesByDm({
-              guild,
+            const pushResult = await confirmAndPushTasksToTrello({
+              channel: textChannel,
               tasks: tasksPayload.tasks,
-              trelloCreated: trelloResult.created,
-              boardName: trelloResult.boardName,
-              listName: trelloResult.listName,
-              preferredMembers,
+              guild,
               transcriptPath,
+              preferredMembers,
+              requesterId: null,
+              includeTasksEmbed: false,
+              trelloConfig: {
+                apiKey: trelloApiKey,
+                token: trelloToken,
+                apiBase: TRELLO_API_BASE,
+                boardId: trelloBoardId,
+                listId: trelloListId,
+              },
             });
-            dmNotified = Boolean(dmResult.sent?.length);
-            const dmReport = formatDmNotifyForDiscord(dmResult);
-            if (dmReport && (textChannel?.isTextBased?.() || textChannel?.send)) {
-              await sendLongMessage(textChannel, dmReport);
+
+            if (pushResult.trelloResult) {
+              const trelloReportPath = filePath.replace(/\.wav$/i, '.trello.json');
+              fs.writeFileSync(
+                trelloReportPath,
+                JSON.stringify(pushResult.trelloResult, null, 2),
+                'utf8',
+              );
+              files.push(trelloReportPath);
+            }
+
+            if (pushResult.status === 'confirmed') {
+              trelloUploaded =
+                !pushResult.trelloResult?.skipped &&
+                (pushResult.trelloResult?.created?.length || 0) > 0;
+              dmNotified = Boolean(pushResult.dmResult?.sent?.length);
+              dmError = pushResult.dmError || null;
+            } else if (pushResult.status === 'cancelled') {
+              trelloError = 'скасовано користувачем';
+            } else if (pushResult.status === 'timeout') {
+              trelloError = 'час підтвердження вийшов';
+            } else {
+              trelloError = pushResult.error || 'помилка підтвердження Trello';
             }
           } catch (error) {
-            console.error('Task DM notify failed:', error);
-            dmError = error.message || 'невідома помилка';
+            console.error('Trello confirm/upload failed:', error);
+            trelloError = error.message || 'невідома помилка';
             if (textChannel?.isTextBased?.() || textChannel?.send) {
-              await sendLongMessage(
+              await sendEmbedMessage(
                 textChannel,
-                `📬 **DM:** не вдалося надіслати особисті задачі — ${dmError}`,
+                buildTrelloErrorEmbed(trelloError),
               );
             }
-          }
-        } catch (error) {
-          console.error('Trello upload failed:', error);
-          trelloError = error.message || 'невідома помилка';
-          if (textChannel?.isTextBased?.() || textChannel?.send) {
-            await sendEmbedMessage(
-              textChannel,
-              buildTrelloErrorEmbed(trelloError),
-            );
           }
         }
       } else if (tasksPayload.tasks.length && (!trelloApiKey || !trelloToken)) {
@@ -1714,7 +1697,7 @@ function buildStopReply({
   }
 
   if (trelloUploaded) {
-    lines.push('Картки задач створено в Trello (опис + дедлайн + учасник).');
+    lines.push('Картки задач створено в Trello після підтвердження.');
   } else if (trelloError) {
     lines.push(`Trello: ${trelloError}`);
   }
