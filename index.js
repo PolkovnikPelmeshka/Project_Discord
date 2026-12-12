@@ -15,6 +15,7 @@
  * 7) /test — бере followup_test.txt → follow-up → JSON → Trello → DM (без голосу)
  * 8) /ask  — питання по змісту останньої зустрічі (ШІ відповідає з follow-up/транскрипту)
  * 9) /history — список минулих зустрічей із підсумками
+ * 10) /mytasks — відкриті картки викликача в Trello
  *
  * Секрети (DISCORD_TOKEN, OPENAI_API_KEY, TRELLO_API_KEY, TRELLO_TOKEN,
  * TRELLO_BOARD_ID / TRELLO_LIST_ID) читаються з файлу .env.
@@ -49,7 +50,9 @@ const {
   buildTrelloErrorEmbed,
   buildAskEmbed,
   buildHistoryEmbeds,
+  buildMyTasksEmbed,
 } = require('./services/discordEmbeds');
+const { fetchMyOpenTrelloCards } = require('./services/trelloMyTasks');
 
 // Голосовий шар Discord:
 // - joinVoiceChannel — підключитись до voice
@@ -189,6 +192,11 @@ const commands = [
     .setName('history')
     .setDescription('Список минулих зустрічей з підсумками')
     .toJSON(),
+  // Відкриті картки викликача в Trello.
+  new SlashCommandBuilder()
+    .setName('mytasks')
+    .setDescription('Показує твої відкриті картки в Trello')
+    .toJSON(),
 ];
 
 /**
@@ -319,6 +327,12 @@ client.on(Events.InteractionCreate, async (interaction) => {
     // /history — список минулих зустрічей з підсумками.
     if (interaction.commandName === 'history') {
       await handleHistory(interaction);
+      return;
+    }
+
+    // /mytasks — відкриті картки викликача в Trello.
+    if (interaction.commandName === 'mytasks') {
+      await handleMyTasks(interaction);
     }
   } catch (error) {
     // Будь-яка неперехоплена помилка в хендлері команди.
@@ -601,6 +615,48 @@ async function handleAskModal(interaction) {
     console.error('/ask failed:', error);
     await interaction.editReply(
       `Не вдалося відповісти: ${error.message || 'невідома помилка'}`,
+    );
+  }
+}
+
+/**
+ * /mytasks — відкриті картки Trello для того, хто викликав команду.
+ */
+async function handleMyTasks(interaction) {
+  if (!trelloApiKey || !trelloToken) {
+    await interaction.reply({
+      content:
+        'Trello не налаштовано. Додай `TRELLO_API_KEY` і `TRELLO_TOKEN` у `.env`, потім перезапусти бота.',
+      flags: MessageFlags.Ephemeral,
+    });
+    return;
+  }
+
+  await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+
+  try {
+    const result = await fetchMyOpenTrelloCards({
+      apiKey: trelloApiKey,
+      token: trelloToken,
+      apiBase: TRELLO_API_BASE,
+      boardId: trelloBoardId,
+      listId: trelloListId,
+      discordUser: interaction.user,
+      guildMember: interaction.member,
+    });
+
+    const displayName =
+      interaction.member?.displayName ||
+      interaction.user.globalName ||
+      interaction.user.username;
+
+    await interaction.editReply({
+      embeds: [buildMyTasksEmbed(result, { displayName })],
+    });
+  } catch (error) {
+    console.error('/mytasks failed:', error);
+    await interaction.editReply(
+      `Не вдалося отримати задачі з Trello: ${error.message || 'невідома помилка'}`,
     );
   }
 }

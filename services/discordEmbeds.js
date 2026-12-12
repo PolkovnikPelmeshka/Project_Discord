@@ -360,6 +360,78 @@ function formatHistoryWhen(date) {
 }
 
 /**
+ * Відкриті картки користувача з Trello (/mytasks).
+ */
+function buildMyTasksEmbed(result, { displayName } = {}) {
+  const who = displayName || result?.member?.fullName || 'ти';
+
+  if (!result?.matched) {
+    return new EmbedBuilder()
+      .setColor(COLORS.error)
+      .setTitle('📋 Мої задачі в Trello')
+      .setDescription(
+        [
+          `Не знайшов тебе серед учасників дошки **${result?.boardName || 'Trello'}**.`,
+          result?.triedNames?.length
+            ? `Шукав за: ${result.triedNames.map((n) => `\`${n}\``).join(', ')}`
+            : null,
+          'Додай свій акаунт на дошку або вирівняй Discord-нік з Trello username/full name.',
+        ]
+          .filter(Boolean)
+          .join('\n'),
+      )
+      .setTimestamp();
+  }
+
+  const cards = result.cards || [];
+  const embed = new EmbedBuilder()
+    .setColor(COLORS.trello)
+    .setTitle('📋 Мої відкриті задачі')
+    .setDescription(
+      [
+        `👤 **${who}** → Trello **${result.member.fullName || result.member.username}**`,
+        `🗂 Дошка: **${result.boardName}**`,
+        cards.length
+          ? `Відкритих карток: **${cards.length}**`
+          : 'Відкритих карток немає 🎉',
+      ].join('\n'),
+    )
+    .setTimestamp();
+
+  for (const [index, card] of cards.slice(0, 25).entries()) {
+    const due = card.due
+      ? `⏰ ${String(card.due).slice(0, 10)}${card.dueComplete ? ' ✅' : ''}`
+      : '⏰ без дедлайну';
+    const labels = card.labels?.length ? `🏷 ${card.labels.join(', ')}` : null;
+    const link = card.url ? `[відкрити](${card.url})` : null;
+    const desc = card.desc ? truncate(card.desc.replace(/\s+/g, ' '), 180) : null;
+
+    embed.addFields({
+      name: `${index + 1}. ${truncate(card.name || 'Без назви', 200)}`.slice(0, 256),
+      value: truncate(
+        [
+          `📂 ${card.listName}`,
+          due,
+          labels,
+          desc ? `📄 ${desc}` : null,
+          link ? `🔗 ${link}` : null,
+        ]
+          .filter(Boolean)
+          .join('\n'),
+        1024,
+      ),
+      inline: false,
+    });
+  }
+
+  if (cards.length > 25) {
+    embed.setFooter({ text: `Показано 25 з ${cards.length}` });
+  }
+
+  return embed;
+}
+
+/**
  * Звіт роботи оркестратора (function calling).
  */
 function buildOrchestratorEmbed(result) {
@@ -421,4 +493,5 @@ module.exports = {
   buildAskEmbed,
   buildHistoryEmbeds,
   buildOrchestratorEmbed,
+  buildMyTasksEmbed,
 };
