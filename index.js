@@ -1,7 +1,24 @@
+/**
+ * Discord-бот для запису голосових розмов.
+ *
+ * Загальний пайплайн:
+ * 1) /join  — бот заходить у голосовий канал і починає записувати кожного, хто говорить
+ * 2) під час розмови аудіо зберігається в пам’яті окремими сегментами (по userId)
+ * 3) /stop  — бот змішує сегменти в один WAV, робить STT з іменами, генерує підсумок ШІ
+ *            і надсилає підсумок у текстовий канал
+ *
+ * Секрети (DISCORD_TOKEN, OPENAI_API_KEY) читаються з файлу .env.
+ */
+
+// Підвантажує змінні з .env у process.env (токен бота, ключ OpenAI тощо).
 require('dotenv').config();
 
+// Робота з файловою системою: створення папок, збереження WAV/TXT.
 const fs = require('fs');
+// Зручна робота зі шляхами (Windows/Linux), щоб зібрати шлях до recordings/.
 const path = require('path');
+
+// Основна бібліотека Discord: клієнт, події, slash-команди, типи каналів.
 const {
   Client,
   Events,
@@ -11,6 +28,11 @@ const {
   SlashCommandBuilder,
   ChannelType,
 } = require('discord.js');
+
+// Голосовий шар Discord:
+// - joinVoiceChannel — підключитись до voice
+// - entersState — дочекатись Ready
+// - EndBehaviorType — коли закінчувати підписку на аудіо користувача (після тиші)
 const {
   joinVoiceChannel,
   entersState,
@@ -18,59 +40,107 @@ const {
   getVoiceConnection,
   EndBehaviorType,
 } = require('@discordjs/voice');
+
+// prism-media: декодер Opus → PCM (сирі семпли звуку).
 const prism = require('prism-media');
+// OpenAI SDK: STT (gpt-transcribe) і чат-модель для підсумку зустрічі.
 const OpenAI = require('openai');
+// toFile перетворює Buffer у File-like об’єкт для API транскрипції без тимчасових файлів.
 const { toFile } = require('openai');
 
+// --- Конфігурація з оточення та константи аудіо ---
+
+// Токен Discord-бота. Без нього логін неможливий.
 const token = process.env.DISCORD_TOKEN;
+// Ключ OpenAI для STT і генерації підсумку.
 const openaiApiKey = process.env.OPENAI_API_KEY;
+// Папка, куди зберігаємо WAV, транскрипти (.txt) і підсумки (.summary.txt).
 const RECORDINGS_DIR = path.join(__dirname, 'recordings');
+
+// Параметри аудіо Discord voice (стандарт для @discordjs/voice):
+// 48 kHz, стерео, 16-bit PCM little-endian.
 const SAMPLE_RATE = 48_000;
 const CHANNELS = 2;
-const BYTES_PER_SAMPLE = 2;
+const BYTES_PER_SAMPLE = 2; // 16 біт = 2 байти на один семпл одного каналу
+// Розмір одного "кадру" семплів для обох каналів: L+R = 4 байти.
 const FRAME_BYTES = CHANNELS * BYTES_PER_SAMPLE;
+// Скільки байт PCM відповідає 1 мс звуку (потрібно для таймкодів і міксу).
 const BYTES_PER_MS = (SAMPLE_RATE * FRAME_BYTES) / 1000;
-const DISCORD_MESSAGE_LIMIT = 1900;
-const MIN_SEGMENT_MS = 250;
-const MERGE_GAP_MS = 1_500;
 
+// Ліміт Discord на довжину повідомлення ~2000 символів; беремо запас.
+const DISCORD_MESSAGE_LIMIT = 1900;
+// Занадто короткі сегменти (<250 мс) часто шум/клік — їх не транскрайбимо.
+const MIN_SEGMENT_MS = 250;
+// Якщо той самий користувач знову заговорив протягом 1.5 с — зливаємо в одну репліку.
+const MERGE_GAP_MS = 1_500;
+// Модель для підсумку (можна перевизначити в .env через OPENAI_SUMMARY_MODEL).
+const SUMMARY_MODEL = process.env.OPENAI_SUMMARY_MODEL || 'gpt-4.1-mini';
+
+// Без токена бот не має сенсу запускатись.
 if (!token) {
   console.error('DISCORD_TOKEN is missing in .env');
   process.exit(1);
 }
 
+// Клієнт OpenAI створюємо лише якщо є ключ.
+// Якщо ключа немає — запис голосу все одно працюватиме, але STT/підсумок впадуть з помилкою.
 const openai = openaiApiKey
   ? new OpenAI({ apiKey: openaiApiKey })
   : null;
 
+// Гарантуємо існування папки recordings/ (recursive: true — не падає, якщо вже є).
 fs.mkdirSync(RECORDINGS_DIR, { recursive: true });
 
-// guildId -> активна сесія запису
+/**
+ * Активні сесії запису по серверах.
+ * Ключ: guildId (один сервер = максимум одна активна сесія).
+ * Значення: об’єкт сесії (сегменти, receiver, textChannelId тощо).
+ */
 const recordingSessions = new Map();
 
+/**
+ * Опис slash-команд, які реєструються в Discord при старті.
+ * toJSON() потрібен для REST API Discord.
+ */
 const commands = [
+  // Проста перевірка, що бот живий і відповідає.
   new SlashCommandBuilder()
     .setName('ping')
     .setDescription('Перевіряє, чи бот онлайн')
     .toJSON(),
+  // Підключення до voice + старт запису.
   new SlashCommandBuilder()
     .setName('join')
     .setDescription('Заходить у твій голосовий канал і починає запис')
     .toJSON(),
+  // Стоп: зберегти аудіо → STT → підсумок у канал → вийти з voice.
   new SlashCommandBuilder()
     .setName('stop')
-    .setDescription('Зупиняє запис, зберігає аудіо, робить STT і виходить з каналу')
+    .setDescription('Зупиняє запис, робить STT, надсилає підсумок у канал і виходить')
     .toJSON(),
 ];
 
+/**
+ * Discord-клієнт.
+ * Intents:
+ * - Guilds: сервери, канали, slash-команди
+ * - GuildVoiceStates: відстеження хто зайшов/вийшов з voice (для auto-leave)
+ */
 const client = new Client({
   intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildVoiceStates],
 });
 
+/**
+ * Подія готовності бота (один раз після логіну).
+ * Тут реєструємо глобальні slash-команди через REST.
+ * Увага: глобальна реєстрація може поширюватись у Discord із затримкою (інколи до кількох хвилин).
+ */
 client.once(Events.ClientReady, async (readyClient) => {
   console.log(`Logged in as ${readyClient.user.tag}`);
 
+  // REST-клієнт Discord API v10 з токеном бота.
   const rest = new REST({ version: '10' }).setToken(token);
+  // put(...) повністю перезаписує список application commands для цього бота.
   await rest.put(Routes.applicationCommands(readyClient.user.id), {
     body: commands,
   });
@@ -78,49 +148,71 @@ client.once(Events.ClientReady, async (readyClient) => {
   console.log('Slash commands registered');
 });
 
-// Якщо з каналу бота вийшли всі люди — зберігаємо запис і виходимо.
+/**
+ * Реакція на зміну голосового стану учасників.
+ * Потрібно, щоб бот сам вийшов і зберіг запис, коли в його каналі не лишилось людей.
+ *
+ * VoiceStateUpdate спрацьовує на будь-який join/leave/move/mute тощо.
+ * Ми фільтруємо лише події, що стосуються каналу, де зараз сидить бот.
+ */
 client.on(Events.VoiceStateUpdate, (oldState, newState) => {
   const guild = oldState.guild ?? newState.guild;
+  // Якщо бот не підключений до voice на цьому сервері — нічого робити.
   const connection = getVoiceConnection(guild.id);
   if (!connection) return;
 
   const botChannelId = connection.joinConfig.channelId;
+  // Людина вийшла саме з каналу бота (або перейшла в інший).
   const leftBotChannel =
     oldState.channelId === botChannelId && newState.channelId !== botChannelId;
+  // Людина зайшла саме в канал бота.
   const joinedBotChannel =
     newState.channelId === botChannelId && oldState.channelId !== botChannelId;
 
+  // Ігноруємо mute/deaf і зміни в інших каналах.
   if (!leftBotChannel && !joinedBotChannel) return;
 
   const channel = guild.channels.cache.get(botChannelId);
+  // Канал зник/не в кеші — просто рвемо з’єднання і фіналізуємо запис.
   if (!channel) {
+    // void = свідомо не чекаємо Promise (fire-and-forget у event handler).
     void finalizeRecording(guild.id, { destroyConnection: true });
     return;
   }
 
+  // Якщо канал порожній від людей — зберегти + підсумок + вийти.
   void leaveIfEmpty(channel);
 });
 
+/**
+ * Обробник усіх взаємодій (кнопки, меню, команди...).
+ * Нас цікавлять лише slash-команди (Chat Input).
+ */
 client.on(Events.InteractionCreate, async (interaction) => {
   if (!interaction.isChatInputCommand()) return;
 
   try {
+    // /ping — миттєва відповідь для health-check.
     if (interaction.commandName === 'ping') {
       await interaction.reply('Pong!');
       return;
     }
 
+    // /join — старт запису.
     if (interaction.commandName === 'join') {
       await handleJoin(interaction);
       return;
     }
 
+    // /stop — кінець запису + STT + підсумок.
     if (interaction.commandName === 'stop') {
       await handleStop(interaction);
     }
   } catch (error) {
+    // Будь-яка неперехоплена помилка в хендлері команди.
     console.error(error);
     const message = 'Не вдалося виконати команду.';
+    // Якщо вже відповіли/зробили defer — треба followUp, інакше звичайний reply.
     if (interaction.deferred || interaction.replied) {
       await interaction.followUp({ content: message, ephemeral: true });
     } else {
@@ -129,7 +221,17 @@ client.on(Events.InteractionCreate, async (interaction) => {
   }
 });
 
+/**
+ * /join — підключити бота до голосового каналу автора команди і почати запис.
+ *
+ * Важливі перевірки:
+ * - команда лише на сервері (не в DM)
+ * - автор уже в voice
+ * - у бота є права Connect/Speak/View/Send
+ * - на сервері ще немає активної сесії запису
+ */
 async function handleJoin(interaction) {
+  // Slash-команди voice не мають сенсу в особистих повідомленнях.
   if (!interaction.inGuild()) {
     await interaction.reply({
       content: 'Цю команду можна використати лише на сервері.',
@@ -139,8 +241,10 @@ async function handleJoin(interaction) {
   }
 
   const member = interaction.member;
+  // Поточний голосовий канал користувача (або undefined, якщо не в voice).
   const voiceChannel = member.voice?.channel;
 
+  // Підтримуємо звичайні voice-канали (не stage/thread тощо).
   if (!voiceChannel || voiceChannel.type !== ChannelType.GuildVoice) {
     await interaction.reply({
       content: 'Спочатку зайди в голосовий канал, а потім використай /join.',
@@ -149,6 +253,7 @@ async function handleJoin(interaction) {
     return;
   }
 
+  // Перевірка прав бота саме в цьому каналі.
   const me = interaction.guild.members.me;
   const permissions = voiceChannel.permissionsFor(me);
   if (!permissions?.has(['Connect', 'Speak', 'ViewChannel', 'SendMessages'])) {
@@ -160,6 +265,7 @@ async function handleJoin(interaction) {
     return;
   }
 
+  // Одна активна сесія на guild — щоб не плутати сегменти/файли.
   if (recordingSessions.has(interaction.guild.id)) {
     await interaction.reply({
       content: 'Запис уже йде. Спочатку зупини його командою /stop.',
@@ -168,11 +274,19 @@ async function handleJoin(interaction) {
     return;
   }
 
+  // deferReply дає час на підключення до voice (Discord вимагає відповідь <3 с,
+  // а join може зайняти довше). Після цього відповідаємо через editReply.
   await interaction.deferReply();
 
+  // Якщо бот уже десь у voice на цьому сервері — спочатку від’єднуємось.
   const existing = getVoiceConnection(interaction.guild.id);
   if (existing) existing.destroy();
 
+  /**
+   * Підключення до voice.
+   * selfDeaf: false — ОБОВ’ЯЗКОВО, інакше Discord не віддає аудіо інших користувачів.
+   * selfMute: true — бот сам не говорить у канал (лише слухає/записує).
+   */
   const connection = joinVoiceChannel({
     channelId: voiceChannel.id,
     guildId: interaction.guild.id,
@@ -181,9 +295,16 @@ async function handleJoin(interaction) {
     selfMute: true,
   });
 
+  // Чекаємо Ready максимум 20 секунд; якщо не вийде — кинеться помилка в catch InteractionCreate.
   await entersState(connection, VoiceConnectionStatus.Ready, 20_000);
-  startRecording(connection, interaction.guild.id, voiceChannel.id);
 
+  // Стартуємо сесію запису. textChannelId запам’ятовуємо, щоб при auto-leave
+  // надіслати підсумок у той самий текстовий канал, звідки викликали /join.
+  startRecording(connection, interaction.guild.id, voiceChannel.id, {
+    textChannelId: interaction.channelId,
+  });
+
+  // Повідомляємо людей у voice-каналі, що почався запис (згадки @user).
   const participants = voiceChannel.members.filter((m) => !m.user.bot);
   const mentions = participants.map((m) => `<@${m.id}>`).join(' ');
   const recordingNotice = mentions
@@ -195,9 +316,14 @@ async function handleJoin(interaction) {
     `Зайшов у ${voiceChannel} і почав запис. Зупинити: /stop`,
   );
 
+  // На випадок race condition: якщо всі вже вийшли саме під час join.
   await leaveIfEmpty(voiceChannel);
 }
 
+/**
+ * /stop — зупинити запис, зберегти WAV, зробити STT з іменами,
+ * згенерувати підсумок ШІ і надіслати його в текстовий канал.
+ */
 async function handleStop(interaction) {
   if (!interaction.inGuild()) {
     await interaction.reply({
@@ -210,6 +336,7 @@ async function handleStop(interaction) {
   const session = recordingSessions.get(interaction.guild.id);
   const connection = getVoiceConnection(interaction.guild.id);
 
+  // Немає ні сесії, ні voice-з’єднання — зупиняти нічого.
   if (!session && !connection) {
     await interaction.reply({
       content: 'Бот зараз не в голосовому каналі і нічого не записує.',
@@ -218,67 +345,80 @@ async function handleStop(interaction) {
     return;
   }
 
+  // STT + LLM можуть зайняти десятки секунд — обов’язково defer.
   await interaction.deferReply();
 
+  // Закриваємо сесію, міксуємо WAV, рвемо voice.
   const result = await finalizeRecording(interaction.guild.id, {
     destroyConnection: true,
   });
 
+  // Якщо ніхто не говорив — сегментів немає, файл не створено.
   if (!result?.filePath) {
     await interaction.editReply('Запис зупинено. Аудіо не збережено (ніхто не говорив).');
     return;
   }
 
+  // Проміжний статус, щоб користувач бачив прогрес у Discord.
   await interaction.editReply('Запис збережено. Розпізнаю мову по спікерах (STT)...');
 
-  const stats = fs.statSync(result.filePath);
-  const files = [];
+  // Повний пайплайн: транскрипт → підсумок → пост у канал + файли для вкладення.
+  const processed = await processTranscriptAndSummary({
+    filePath: result.filePath,
+    segments: result.segments,
+    guild: interaction.guild,
+    textChannel: interaction.channel,
+  });
 
-  // Discord ліміт вкладення для ботів ~25 МБ
-  if (stats.size > 0 && stats.size <= 24 * 1024 * 1024) {
-    files.push(result.filePath);
-  }
-
-  let transcript = null;
-  let transcriptPath = null;
-  let sttError = null;
-
-  try {
-    transcript = await transcribeWithSpeakers(result.segments, interaction.guild);
-    transcriptPath = result.filePath.replace(/\.wav$/i, '.txt');
-    fs.writeFileSync(transcriptPath, transcript || '', 'utf8');
-    files.push(transcriptPath);
-  } catch (error) {
-    console.error('STT failed:', error);
-    sttError = error.message || 'невідома помилка';
-  }
-
+  // Фінальна відповідь на slash-команду (з вкладеннями WAV/TXT за можливості).
   const reply = {
     content: buildStopReply({
       audioPath: result.filePath,
-      transcript,
-      transcriptPath,
-      sttError,
-      audioAttached: files.includes(result.filePath),
+      transcript: processed.transcript,
+      transcriptPath: processed.transcriptPath,
+      sttError: processed.sttError,
+      summaryError: processed.summaryError,
+      summaryPosted: processed.summaryPosted,
+      audioAttached: processed.files.includes(result.filePath),
     }),
   };
 
-  if (files.length) reply.files = files;
+  if (processed.files.length) reply.files = processed.files;
   await interaction.editReply(reply);
 }
 
-function startRecording(connection, guildId, channelId) {
+/**
+ * Створює й реєструє сесію запису для guild.
+ *
+ * @param {VoiceConnection} connection — активне voice-з’єднання
+ * @param {string} guildId
+ * @param {string} channelId — id голосового каналу
+ * @param {{ textChannelId?: string }} options — куди потім слати підсумок
+ */
+function startRecording(connection, guildId, channelId, { textChannelId } = {}) {
   const session = {
     guildId,
     channelId,
+    // Текстовий канал для підсумку (звідки був /join). Може бути null.
+    textChannelId: textChannelId || null,
+    // Момент старту сесії — нульова точка для таймкодів [mm:ss].
     startedAt: Date.now(),
+    // Масив реплік: { userId, offsetMs, pcm Buffer }.
     segments: [],
+    // Хто зараз активно пишеться (щоб не відкривати другий stream на того ж user).
     activeUsers: new Set(),
+    // Збережена функція-слухач, щоб потім зняти її через .off(...).
     speakingHandler: null,
+    // Receiver дає окремі Opus-потоки по кожному userId (це і є "безкоштовна діаризація").
     receiver: connection.receiver,
   };
 
+  /**
+   * Discord емітить 'start', коли користувач починає говорити (VAD на їхньому боці).
+   * На кожен старт відкриваємо підписку на його аудіо до паузи/тиші.
+   */
   const onSpeakingStart = (userId) => {
+    // Якщо вже пишемо цього user — не створюємо паралельний stream.
     if (session.activeUsers.has(userId)) return;
     recordUserSegment(session, userId);
   };
@@ -288,10 +428,18 @@ function startRecording(connection, guildId, channelId) {
   recordingSessions.set(guildId, session);
 }
 
+/**
+ * Записує одну "репліку" користувача: від початку мови до тиші ~300 мс.
+ *
+ * Discord віддає Opus-пакети → декодуємо в PCM → накопичуємо в segments.
+ * offsetMs — час початку репліки відносно старту всієї сесії (для таймлайну).
+ */
 function recordUserSegment(session, userId) {
   session.activeUsers.add(userId);
   const offsetMs = Date.now() - session.startedAt;
 
+  // Підписка на аудіо конкретного userId.
+  // AfterSilence + 300ms: коли людина замовкла на 0.3 с — stream завершується (end).
   const opusStream = session.receiver.subscribe(userId, {
     end: {
       behavior: EndBehaviorType.AfterSilence,
@@ -299,14 +447,18 @@ function recordUserSegment(session, userId) {
     },
   });
 
+  // Opus (стиснутий) → PCM s16le stereo 48kHz.
+  // frameSize 960 = 20 мс при 48 kHz (типовий розмір кадру Discord).
   const decoder = new prism.opus.Decoder({
     rate: SAMPLE_RATE,
     channels: CHANNELS,
     frameSize: 960,
   });
 
+  // Сюди складаємо всі PCM-шматки однієї репліки.
   const chunks = [];
 
+  // Прибираємо user з activeUsers і знімаємо error-слухачі.
   const cleanup = () => {
     session.activeUsers.delete(userId);
     opusStream.removeListener('error', onError);
@@ -321,8 +473,11 @@ function recordUserSegment(session, userId) {
   opusStream.on('error', onError);
   decoder.on('error', onError);
 
+  // Ланцюжок: Opus stream → Decoder → data events з PCM.
   opusStream.pipe(decoder);
   decoder.on('data', (chunk) => chunks.push(chunk));
+
+  // Коли тиша закінчила підписку — зберігаємо сегмент у сесію.
   decoder.once('end', () => {
     cleanup();
     if (chunks.length === 0) return;
@@ -334,63 +489,264 @@ function recordUserSegment(session, userId) {
   });
 }
 
+/**
+ * Завершує сесію запису:
+ * - знімає speaking-listener
+ * - чекає завершення активних підписок
+ * - міксує всі сегменти в один WAV на диск
+ * - опційно рве voice-з’єднання
+ *
+ * @returns {{ filePath: string|null, segments: Array, textChannelId: string|null }}
+ */
 async function finalizeRecording(guildId, { destroyConnection }) {
   const session = recordingSessions.get(guildId);
+
+  // Більше не слухаємо нові "start speaking".
   if (session?.speakingHandler) {
     session.receiver.speaking.off('start', session.speakingHandler);
   }
 
-  // Даємо час завершити поточні сегменти після тиші.
+  // Даємо час завершити поточні сегменти після тиші (до 5 с).
   if (session?.activeUsers.size) {
     await waitFor(() => session.activeUsers.size === 0, 5_000);
   }
 
+  // Копіюємо сегменти перед видаленням сесії з Map.
   const segments = session?.segments ? [...session.segments] : [];
   recordingSessions.delete(guildId);
 
   let filePath = null;
   if (segments.length) {
+    // Ім’я файлу: recording-<guildId>-<ISO-час>.wav
+    // Двокрапки/крапки в ISO замінюємо, щоб шлях був валідний на Windows.
     const stamp = new Date(session.startedAt)
       .toISOString()
       .replace(/[:.]/g, '-');
     filePath = path.join(RECORDINGS_DIR, `recording-${guildId}-${stamp}.wav`);
+    // Зводимо всіх спікерів у один стерео WAV зі збереженням таймінгу.
     const wav = mixSegmentsToWav(segments);
     fs.writeFileSync(filePath, wav);
     console.log(`Saved recording: ${filePath}`);
   }
 
+  // Виходимо з голосового каналу.
   if (destroyConnection) {
     const connection = getVoiceConnection(guildId);
     if (connection) connection.destroy();
   }
 
-  return { filePath, segments };
+  return {
+    filePath,
+    segments,
+    textChannelId: session?.textChannelId || null,
+  };
 }
 
+/**
+ * Після збереження WAV:
+ * 1) STT по кожному спікеру → текст з іменами
+ * 2) LLM-підсумок (зміст / рішення / задачі)
+ * 3) надсилання підсумку в текстовий канал
+ * 4) підготовка списку файлів для вкладення у відповідь Discord
+ */
+async function processTranscriptAndSummary({
+  filePath,
+  segments,
+  guild,
+  textChannel,
+}) {
+  const files = [];
+  const stats = fs.statSync(filePath);
+
+  // Discord ліміт вкладення для звичайних ботів ~25 МБ (беремо 24 МБ із запасом).
+  if (stats.size > 0 && stats.size <= 24 * 1024 * 1024) {
+    files.push(filePath);
+  }
+
+  let transcript = null;
+  let transcriptPath = null;
+  let summaryPath = null;
+  let sttError = null;
+  let summaryError = null;
+  let summaryPosted = false;
+
+  // --- Крок 1: Speech-to-Text з іменами ---
+  try {
+    transcript = await transcribeWithSpeakers(segments, guild);
+    // Поруч із WAV кладемо .txt з повним транскриптом.
+    transcriptPath = filePath.replace(/\.wav$/i, '.txt');
+    fs.writeFileSync(transcriptPath, transcript || '', 'utf8');
+    files.push(transcriptPath);
+  } catch (error) {
+    console.error('STT failed:', error);
+    sttError = error.message || 'невідома помилка';
+    // Без транскрипту підсумок робити немає сенсу.
+    return { files, transcript, transcriptPath, summaryPath, sttError, summaryError, summaryPosted };
+  }
+
+  // Порожній транскрипт (лише шум/тиша) — теж без підсумку.
+  if (!transcript) {
+    return { files, transcript, transcriptPath, summaryPath, sttError, summaryError, summaryPosted };
+  }
+
+  // --- Крок 2: Підсумок зустрічі через LLM ---
+  try {
+    // Індикатор "бот друкує..." у каналі (необов’язково, просто UX).
+    if (textChannel) {
+      await textChannel.sendTyping?.().catch(() => {});
+    }
+
+    const summary = await summarizeMeeting(transcript);
+    summaryPath = filePath.replace(/\.wav$/i, '.summary.txt');
+    fs.writeFileSync(summaryPath, summary, 'utf8');
+    files.push(summaryPath);
+
+    // Надсилаємо підсумок окремими повідомленнями в канал (не лише в reply на /stop).
+    if (textChannel?.isTextBased?.() || textChannel?.send) {
+      await sendLongMessage(
+        textChannel,
+        `📋 **Підсумок розмови**\n\n${summary}`,
+      );
+      summaryPosted = true;
+    }
+  } catch (error) {
+    console.error('Summary failed:', error);
+    summaryError = error.message || 'невідома помилка';
+  }
+
+  return { files, transcript, transcriptPath, summaryPath, sttError, summaryError, summaryPosted };
+}
+
+/**
+ * Просить чат-модель зробити структурований протокол зустрічі українською:
+ * Підсумок / Рішення / Задачі.
+ *
+ * temperature 0.2 — менше "творчості", більше вірності транскрипту.
+ */
+async function summarizeMeeting(transcript) {
+  if (!openai) {
+    throw new Error('OPENAI_API_KEY is missing in .env');
+  }
+
+  const completion = await openai.chat.completions.create({
+    model: SUMMARY_MODEL,
+    temperature: 0.2,
+    messages: [
+      {
+        // System задає роль і жорсткий формат відповіді.
+        role: 'system',
+        content: [
+          'Ти помічник для протоколів зустрічей.',
+          'На основі транскрипту розмови зроби структурований зміст українською мовою.',
+          'Використовуй саме такий формат:',
+          '',
+          '## Підсумок',
+          'Короткий зміст розмови (3–6 речень).',
+          '',
+          '## Рішення',
+          '- рішення 1',
+          '',
+          '## Задачі',
+          '- [ ] задача (відповідальний, якщо згадується)',
+          '',
+          'Якщо в розділі немає змісту — напиши «Немає».',
+          'Не вигадуй фактів, яких немає в транскрипті.',
+          'Зберігай імена учасників, якщо вони важливі для рішень або задач.',
+        ].join('\n'),
+      },
+      {
+        // User передає сам транскрипт як вхідні дані.
+        role: 'user',
+        content: `Транскрипт розмови:\n\n${transcript}`,
+      },
+    ],
+  });
+
+  const text = completion.choices?.[0]?.message?.content?.trim();
+  if (!text) {
+    throw new Error('Модель повернула порожній підсумок');
+  }
+  return text;
+}
+
+/**
+ * Надсилає довгий текст у канал кількома повідомленнями,
+ * якщо він довший за ліміт Discord.
+ */
+async function sendLongMessage(channel, content) {
+  const chunks = splitDiscordMessage(content, DISCORD_MESSAGE_LIMIT);
+  for (const chunk of chunks) {
+    await channel.send(chunk);
+  }
+}
+
+/**
+ * Ріже текст на шматки ≤ limit символів.
+ * Намагається різати по переносу рядка, щоб не розривати речення посередині.
+ * Якщо зручного \n немає (дуже довгий рядок) — ріже жорстко по limit.
+ */
+function splitDiscordMessage(content, limit) {
+  if (content.length <= limit) return [content];
+
+  const chunks = [];
+  let remaining = content;
+
+  while (remaining.length > limit) {
+    let cut = remaining.lastIndexOf('\n', limit);
+    // Якщо найближчий \n надто близько до початку шматка — краще жорсткий cut.
+    if (cut < limit * 0.5) cut = limit;
+    chunks.push(remaining.slice(0, cut).trimEnd());
+    remaining = remaining.slice(cut).trimStart();
+  }
+
+  if (remaining) chunks.push(remaining);
+  return chunks;
+}
+
+/**
+ * Транскрибує всі сегменти з прив’язкою до Discord-імен.
+ *
+ * Ідея: у Discord аудіо вже розділене по userId, тому "хто говорить"
+ * ми знаємо точно — не треба вгадувати діаризацією по змішаному файлу.
+ *
+ * Результат виглядає так:
+ * [00:02] Ім'я1: текст
+ * [00:08] Ім'я2: текст
+ */
 async function transcribeWithSpeakers(segments, guild) {
   if (!openai) {
     throw new Error('OPENAI_API_KEY is missing in .env');
   }
 
+  // Зливаємо близькі репліки одного юзера і відкидаємо занадто короткі.
   const utterances = mergeUtterances(segments).filter(
     (u) => u.pcm.length / BYTES_PER_MS >= MIN_SEGMENT_MS,
   );
 
   if (!utterances.length) return '';
 
+  // Кеш імен, щоб не робити fetch одного member багато разів.
   const nameCache = new Map();
   const lines = [];
 
+  // Послідовно: менше ризик rate-limit OpenAI, простіший порядок у тексті.
   for (const utterance of utterances) {
     const name = await resolveSpeakerName(guild, utterance.userId, nameCache);
     const text = await transcribePcm(utterance.pcm);
-    if (!text) continue;
+    if (!text) continue; // модель інколи повертає порожньо на шум
     lines.push(`[${formatTimestamp(utterance.offsetMs)}] ${name}: ${text}`);
   }
 
   return lines.join('\n');
 }
 
+/**
+ * Об’єднує сусідні сегменти ОДНОГО користувача, якщо пауза між ними ≤ MERGE_GAP_MS.
+ * Між ними вставляємо тишу відповідної довжини, щоб не злипались слова в STT.
+ *
+ * Навіщо: Discord ріже мову на багато коротких AfterSilence-сегментів;
+ * менше API-викликів і природніші репліки в транскрипті.
+ */
 function mergeUtterances(segments) {
   const sorted = [...segments].sort((a, b) => a.offsetMs - b.offsetMs);
   const groups = [];
@@ -400,7 +756,9 @@ function mergeUtterances(segments) {
     const lastEnd = last ? last.offsetMs + last.pcm.length / BYTES_PER_MS : 0;
     const gapMs = segment.offsetMs - lastEnd;
 
+    // Той самий спікер і невелика пауза → дописуємо до попередньої репліки.
     if (last && last.userId === segment.userId && gapMs >= 0 && gapMs <= MERGE_GAP_MS) {
+      // Кількість байт тиші вирівнюємо по FRAME_BYTES (повні стерео-семпли).
       const silenceBytes =
         Math.floor((gapMs * BYTES_PER_MS) / FRAME_BYTES) * FRAME_BYTES;
       const silence = silenceBytes > 0 ? Buffer.alloc(silenceBytes) : Buffer.alloc(0);
@@ -408,6 +766,7 @@ function mergeUtterances(segments) {
       continue;
     }
 
+    // Нова репліка (інший юзер або велика пауза).
     groups.push({
       userId: segment.userId,
       offsetMs: segment.offsetMs,
@@ -418,11 +777,17 @@ function mergeUtterances(segments) {
   return groups;
 }
 
+/**
+ * Перетворює Discord userId → читабельне ім’я на сервері.
+ * Пріоритет: nickname сервера (displayName) → globalName → username.
+ * Якщо member недоступний — fallback "User <id>".
+ */
 async function resolveSpeakerName(guild, userId, cache) {
   if (cache.has(userId)) return cache.get(userId);
 
   let name = `User ${userId}`;
   try {
+    // Спочатку кеш guild.members, якщо немає — fetch з API.
     const member =
       guild.members.cache.get(userId) || (await guild.members.fetch(userId));
     name = member.displayName || member.user.globalName || member.user.username;
@@ -434,6 +799,11 @@ async function resolveSpeakerName(guild, userId, cache) {
   return name;
 }
 
+/**
+ * Відправляє один PCM-буфер у OpenAI gpt-transcribe і повертає текст.
+ * Спочатку пакуємо PCM у WAV (API очікує аудіофайл з заголовком),
+ * потім toFile робить з Buffer валідний upload.
+ */
 async function transcribePcm(pcm) {
   const wav = encodeWav(pcm, SAMPLE_RATE, CHANNELS);
   const file = await toFile(wav, 'utterance.wav', { type: 'audio/wav' });
@@ -444,6 +814,10 @@ async function transcribePcm(pcm) {
   return (transcription.text || '').trim();
 }
 
+/**
+ * Мілісекунди від старту запису → рядок mm:ss для транскрипту.
+ * Приклад: 125000 → "02:05"
+ */
 function formatTimestamp(offsetMs) {
   const totalSec = Math.max(0, Math.floor(offsetMs / 1000));
   const minutes = Math.floor(totalSec / 60);
@@ -451,15 +825,24 @@ function formatTimestamp(offsetMs) {
   return `${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`;
 }
 
+/**
+ * Збирає текст відповіді на /stop:
+ * - статус збереження файлу
+ * - чи надіслано підсумок / яка помилка
+ * - скорочений або повний транскрипт (з урахуванням ліміту повідомлення)
+ */
 function buildStopReply({
   audioPath,
   transcript,
   transcriptPath,
   sttError,
+  summaryError,
+  summaryPosted,
   audioAttached,
 }) {
   const lines = [`Запис збережено: \`${path.basename(audioPath)}\``];
 
+  // Якщо WAV завеликий для вкладення — показуємо шлях на диску.
   if (!audioAttached) {
     lines.push(`Файл: \`${audioPath}\``);
   }
@@ -474,10 +857,18 @@ function buildStopReply({
     return lines.join('\n');
   }
 
+  if (summaryPosted) {
+    lines.push('Підсумок (зміст, рішення, задачі) надіслано в канал.');
+  } else if (summaryError) {
+    lines.push(`Підсумок не вдався: ${summaryError}`);
+  }
+
   lines.push('', '**Транскрипт (хто що сказав):**');
   if (transcript.length <= DISCORD_MESSAGE_LIMIT) {
     lines.push(transcript);
   } else {
+    // У відповіді slash-команди показуємо лише початок;
+    // повний текст уже є у .txt вкладенні / на диску.
     lines.push(
       `${transcript.slice(0, DISCORD_MESSAGE_LIMIT)}…`,
       '',
@@ -488,10 +879,24 @@ function buildStopReply({
   return lines.join('\n');
 }
 
+/**
+ * Змішує сегменти різних користувачів в один PCM-таймлайн, потім пакує в WAV.
+ *
+ * Алгоритм:
+ * 1) знаходимо загальну тривалість (найпізніший кінець сегмента)
+ * 2) створюємо буфери сум і лічильників на кожен семпл
+ * 3) додаємо семпли кожного сегмента з правильним зміщенням у часі
+ * 4) якщо кілька людей говорили одночасно — беремо середнє (sums/counts)
+ * 5) кліпаємо значення в діапазон int16 [-32768; 32767]
+ *
+ * Це дає один файл для прослуховування; для імен у тексті ми все одно
+ * використовуємо окремі сегменти (transcribeWithSpeakers).
+ */
 function mixSegmentsToWav(segments) {
   const bytesPerMs = (SAMPLE_RATE * FRAME_BYTES) / 1000;
   let maxEndMs = 0;
 
+  // Максимальний час кінця серед усіх сегментів = довжина міксу.
   for (const segment of segments) {
     const durationMs = segment.pcm.length / bytesPerMs;
     maxEndMs = Math.max(maxEndMs, segment.offsetMs + durationMs);
@@ -499,13 +904,17 @@ function mixSegmentsToWav(segments) {
 
   const totalFrames = Math.max(1, Math.ceil((maxEndMs * SAMPLE_RATE) / 1000));
   const totalSamples = totalFrames * CHANNELS;
+  // Float64 для сум, щоб не переповнити int під час додавання кількох голосів.
   const sums = new Float64Array(totalSamples);
+  // Скільки голосів потрапило в цей семпл (для усереднення).
   const counts = new Uint16Array(totalSamples);
 
   for (const segment of segments) {
+    // Початковий індекс семпла = offset у часі * sampleRate * channels.
     const startSample =
       Math.floor((segment.offsetMs * SAMPLE_RATE) / 1000) * CHANNELS;
 
+    // PCM little-endian int16: кожні 2 байти = 1 семпл одного каналу.
     for (let i = 0; i + 1 < segment.pcm.length; i += 2) {
       const sampleIndex = startSample + i / 2;
       if (sampleIndex >= totalSamples) break;
@@ -514,6 +923,7 @@ function mixSegmentsToWav(segments) {
     }
   }
 
+  // Фінальний PCM: середнє по counts, з кліпінгом у int16.
   const pcm = Buffer.alloc(totalSamples * BYTES_PER_SAMPLE);
   for (let i = 0; i < totalSamples; i++) {
     let value = counts[i] > 0 ? sums[i] / counts[i] : 0;
@@ -524,28 +934,41 @@ function mixSegmentsToWav(segments) {
   return encodeWav(pcm, SAMPLE_RATE, CHANNELS);
 }
 
+/**
+ * Пакує сирий PCM у WAV-контейнер (44-байтний RIFF-заголовок + data).
+ * Без цього заголовка багато плеєрів і API не зрозуміють формат аудіо.
+ *
+ * Поля заголовка (стандартний PCM WAV):
+ * - audio format = 1 (PCM)
+ * - channels / sampleRate / byteRate / blockAlign / bitsPerSample=16
+ */
 function encodeWav(pcm, sampleRate, channels) {
   const header = Buffer.alloc(44);
   const byteRate = sampleRate * channels * BYTES_PER_SAMPLE;
   const blockAlign = channels * BYTES_PER_SAMPLE;
 
   header.write('RIFF', 0);
-  header.writeUInt32LE(36 + pcm.length, 4);
+  header.writeUInt32LE(36 + pcm.length, 4); // розмір файлу мінус 8 байт
   header.write('WAVE', 8);
   header.write('fmt ', 12);
-  header.writeUInt32LE(16, 16);
-  header.writeUInt16LE(1, 20);
+  header.writeUInt32LE(16, 16); // розмір fmt-chunk
+  header.writeUInt16LE(1, 20); // PCM
   header.writeUInt16LE(channels, 22);
   header.writeUInt32LE(sampleRate, 24);
   header.writeUInt32LE(byteRate, 28);
   header.writeUInt16LE(blockAlign, 32);
-  header.writeUInt16LE(16, 34);
+  header.writeUInt16LE(16, 34); // bits per sample
   header.write('data', 36);
   header.writeUInt32LE(pcm.length, 40);
 
   return Buffer.concat([header, pcm]);
 }
 
+/**
+ * Чекає, доки predicate() стане true, або скінчиться timeoutMs.
+ * Використовується, щоб дочекатись кінця активних audio-stream’ів перед міксом.
+ * Полінг кожні 100 мс — достатньо для нашого кейсу.
+ */
 function waitFor(predicate, timeoutMs) {
   return new Promise((resolve) => {
     const started = Date.now();
@@ -558,16 +981,50 @@ function waitFor(predicate, timeoutMs) {
   });
 }
 
+/**
+ * Учасники каналу без ботів.
+ * Потрібно, щоб бот не вважав "канал зайнятим" лише через себе/інших ботів.
+ */
 function nonBotMembers(channel) {
   return channel.members.filter((member) => !member.user.bot);
 }
 
+/**
+ * Якщо в голосовому каналі бота не лишилось людей:
+ * - зберігаємо WAV
+ * - робимо STT + підсумок
+ * - надсилаємо підсумок у textChannel, звідки був /join
+ *
+ * Це запасний сценарій, коли забули натиснути /stop і всі просто вийшли.
+ */
 async function leaveIfEmpty(channel) {
   const connection = getVoiceConnection(channel.guild.id);
+  // Бот не в цьому каналі / взагалі не підключений.
   if (!connection || connection.joinConfig.channelId !== channel.id) return;
+  // Ще є люди — нічого не робимо.
   if (nonBotMembers(channel).size > 0) return;
 
-  await finalizeRecording(channel.guild.id, { destroyConnection: true });
+  const result = await finalizeRecording(channel.guild.id, {
+    destroyConnection: true,
+  });
+  // Ніхто не говорив — файлу немає, підсумок не будуємо.
+  if (!result?.filePath) return;
+
+  // Відновлюємо текстовий канал за збереженим id (може бути null).
+  let textChannel = null;
+  if (result.textChannelId) {
+    textChannel = await channel.guild.channels
+      .fetch(result.textChannelId)
+      .catch(() => null);
+  }
+
+  await processTranscriptAndSummary({
+    filePath: result.filePath,
+    segments: result.segments,
+    guild: channel.guild,
+    textChannel,
+  });
 }
 
+// Вхід у Discord з токеном. Після успіху спрацює ClientReady.
 client.login(token);
