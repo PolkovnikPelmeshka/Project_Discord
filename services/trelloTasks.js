@@ -378,9 +378,96 @@ function formatTrelloUploadForDiscord(result) {
   return lines.join('\n');
 }
 
+/**
+ * Готує контекст дошки/списку/учасників для одиночних tool-викликів агента.
+ */
+async function prepareTrelloContext(options) {
+  const {
+    apiKey,
+    token,
+    apiBase = 'https://api.trello.com/1',
+    boardId: configuredBoardId,
+    listId: configuredListId,
+    listName = process.env.TRELLO_LIST_NAME || '',
+  } = options;
+
+  if (!apiKey || !token) {
+    throw new Error('TRELLO_API_KEY / TRELLO_TOKEN відсутні');
+  }
+
+  const auth = { key: apiKey, token };
+  const resolved = await resolveBoardAndList({
+    apiBase,
+    auth,
+    boardId: configuredBoardId,
+    listId: configuredListId,
+    listName,
+  });
+  const members = await fetchBoardMembers(apiBase, auth, resolved.boardId);
+  const labels = await ensureFollowUpLabels(apiBase, auth, resolved.boardId);
+
+  return {
+    apiBase,
+    auth,
+    ...resolved,
+    members,
+    labels,
+    nextIndex: 0,
+  };
+}
+
+/**
+ * Створює одну картку (для function calling).
+ */
+async function createOneTrelloCard(ctx, taskLike) {
+  const task = {
+    заголовок: taskLike.title || taskLike.заголовок || 'Задача без назви',
+    відповідальний: taskLike.assignee || taskLike.відповідальний || null,
+    дедлайн: taskLike.due || taskLike.дедлайн || null,
+    дедлайн_iso: taskLike.due_iso || taskLike.дедлайн_iso || null,
+    зміст: taskLike.description || taskLike.зміст || '',
+  };
+
+  const index = ctx.nextIndex || 0;
+  ctx.nextIndex = index + 1;
+
+  const title = buildCardTitle(task);
+  const description = buildCardDescription(task);
+  const due = resolveDueDate(task.дедлайн_iso || task.дедлайн);
+  const memberId = matchMemberId(task.відповідальний, ctx.members);
+  const labelId = pickLabelId(task, ctx.labels, index);
+  const coverColor = COVER_COLORS[index % COVER_COLORS.length];
+
+  const card = await createTrelloCard(ctx.apiBase, ctx.auth, {
+    idList: ctx.listId,
+    name: title,
+    desc: description,
+    due,
+    idMembers: memberId ? [memberId] : [],
+    idLabels: labelId ? [labelId] : [],
+  });
+
+  await setCardCover(ctx.apiBase, ctx.auth, card.id, coverColor).catch(() => null);
+
+  return {
+    ok: true,
+    title: task.заголовок,
+    assignee: task.відповідальний,
+    memberMatched: Boolean(memberId),
+    due: due || null,
+    url: card.shortUrl || card.url,
+    id: card.id,
+    boardName: ctx.boardName,
+    listName: ctx.listName,
+    coverColor,
+  };
+}
+
 module.exports = {
   uploadTasksToTrello,
   formatTrelloUploadForDiscord,
   buildCardDescription,
   buildCardTitle,
+  prepareTrelloContext,
+  createOneTrelloCard,
 };

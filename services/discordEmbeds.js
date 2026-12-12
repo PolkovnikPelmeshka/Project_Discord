@@ -359,6 +359,58 @@ function formatHistoryWhen(date) {
   return `${pad(date.getDate())}.${pad(date.getMonth() + 1)}.${date.getFullYear()} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 
+/**
+ * Звіт роботи оркестратора (function calling).
+ */
+function buildOrchestratorEmbed(result) {
+  const cards = result?.createdCards || result?.trelloResult?.created || [];
+  const dms = result?.sentDms || result?.dmResult?.sent || [];
+  const failed = result?.failedDms || result?.dmResult?.failed || [];
+
+  const embed = new EmbedBuilder()
+    .setColor(COLORS.success)
+    .setTitle('🤖 Агент Follow-up (function calling)')
+    .setDescription(
+      [
+        result?.finalText ? truncate(result.finalText, 800) : null,
+        `🃏 Карток: **${cards.length}**`,
+        `📬 DM: **${dms.length}**` + (failed.length ? ` (помилок: ${failed.length})` : ''),
+        result?.boardName
+          ? `🗂 ${result.boardName}${result.listName ? ` → ${result.listName}` : ''}`
+          : null,
+      ]
+        .filter(Boolean)
+        .join('\n'),
+    )
+    .setTimestamp();
+
+  for (const [index, card] of cards.slice(0, 10).entries()) {
+    embed.addFields({
+      name: `🃏 ${index + 1}. ${truncate(card.title || 'Картка', 200)}`.slice(0, 256),
+      value: [
+        card.assignee ? `👤 ${card.assignee}` : '👤 —',
+        card.url ? `🔗 [Trello](${card.url})` : null,
+      ]
+        .filter(Boolean)
+        .join('\n'),
+      inline: true,
+    });
+  }
+
+  if (dms.length) {
+    embed.addFields({
+      name: '📬 Кому надіслано DM',
+      value: truncate(
+        dms.map((d) => `<@${d.userId || d.id}>`).join(', '),
+        1024,
+      ),
+      inline: false,
+    });
+  }
+
+  return embed;
+}
+
 module.exports = {
   COLORS,
   buildFollowUpEmbed,
@@ -368,4 +420,5 @@ module.exports = {
   buildPersonalTasksEmbed,
   buildAskEmbed,
   buildHistoryEmbeds,
+  buildOrchestratorEmbed,
 };

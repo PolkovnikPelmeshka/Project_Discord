@@ -1,6 +1,7 @@
 /**
- * Підтвердження перед створенням карток у Trello:
- * Discord-кнопки «Підтвердити» / «Скасувати».
+ * Підтвердження перед діями агента:
+ * Discord-кнопки «Підтвердити» / «Скасувати»,
+ * після confirm — оркестратор з function calling.
  */
 
 const crypto = require('crypto');
@@ -10,22 +11,19 @@ const {
   ButtonStyle,
   ComponentType,
 } = require('discord.js');
-const { uploadTasksToTrello } = require('./trelloTasks');
 const {
   buildTasksEmbed,
-  buildTrelloUploadEmbed,
   buildTrelloErrorEmbed,
+  buildOrchestratorEmbed,
 } = require('./discordEmbeds');
-const {
-  notifyAssigneesByDm,
-  formatDmNotifyForDiscord,
-} = require('./taskDmNotify');
+const { formatDmNotifyForDiscord } = require('./taskDmNotify');
+const { runFollowUpOrchestrator } = require('../agents/followUpOrchestrator');
 
 const DEFAULT_TIMEOUT_MS = 10 * 60 * 1000;
 
 /**
  * Показує задачі з кнопками і чекає рішення.
- * Після «Підтвердити» створює картки і шле DM.
+ * Після «Підтвердити» запускає агента з інструментами Trello/DM.
  */
 async function confirmAndPushTasksToTrello({
   channel,
@@ -37,6 +35,9 @@ async function confirmAndPushTasksToTrello({
   trelloConfig,
   timeoutMs = DEFAULT_TIMEOUT_MS,
   includeTasksEmbed = true,
+  openai = null,
+  model = null,
+  summary = '',
 }) {
   if (!channel?.send) {
     return { status: 'error', error: 'Немає каналу для підтвердження Trello' };
@@ -46,6 +47,9 @@ async function confirmAndPushTasksToTrello({
   }
   if (!trelloConfig?.apiKey || !trelloConfig?.token) {
     return { status: 'error', error: 'Trello не налаштовано' };
+  }
+  if (!openai || !model) {
+    return { status: 'error', error: 'OpenAI не налаштовано для оркестратора' };
   }
 
   const requestId = crypto.randomUUID().slice(0, 8);
@@ -67,8 +71,8 @@ async function confirmAndPushTasksToTrello({
 
   const promptPayload = {
     content: [
-      '📥 **Створити ці задачі в Trello?**',
-      `Задач: **${tasks.length}**`,
+      '🤖 **Запустити агента Follow-up?**',
+      `Він сам через інструменти створить картки в Trello і надішле DM (${tasks.length} задач).`,
       requesterId
         ? `Підтвердити може <@${requesterId}> (таймаут ${Math.round(timeoutMs / 60000)} хв).`
         : `Натисни кнопку протягом ${Math.round(timeoutMs / 60000)} хв.`,
@@ -78,7 +82,7 @@ async function confirmAndPushTasksToTrello({
   if (includeTasksEmbed) {
     promptPayload.embeds = [
       buildTasksEmbed(tasks, {
-        title: '🎯 Задачі → Trello (очікує підтвердження)',
+        title: '🎯 Задачі → агент (очікує підтвердження)',
       }),
     ];
   }
@@ -109,7 +113,7 @@ async function confirmAndPushTasksToTrello({
   } catch {
     await prompt
       .edit({
-        content: '⌛ Час підтвердження вийшов — картки в Trello **не** створено.',
+        content: '⌛ Час підтвердження вийшов — агент **не** запускався.',
         components: [],
       })
       .catch(() => {});
@@ -120,46 +124,41 @@ async function confirmAndPushTasksToTrello({
 
   if (!confirmed) {
     await decision.update({
-      content: `❌ <@${decision.user.id}> скасував створення карток у Trello.`,
+      content: `❌ <@${decision.user.id}> скасував запуск агента.`,
       components: [],
     });
     return { status: 'cancelled', userId: decision.user.id };
   }
 
   await decision.update({
-    content: `✅ <@${decision.user.id}> підтвердив. Створюю картки в Trello...`,
+    content: `✅ <@${decision.user.id}> підтвердив. Агент викликає інструменти (Trello / DM)...`,
     components: [],
   });
 
   try {
-    const trelloResult = await uploadTasksToTrello(tasks, trelloConfig);
-
-    await channel.send({
-      embeds: [buildTrelloUploadEmbed(trelloResult)],
+    const orchestratorResult = await runFollowUpOrchestrator({
+      openai,
+      model,
+      summary,
+      tasks,
+      guild,
+      transcriptPath,
+      preferredMembers,
+      trelloConfig,
     });
 
-    let dmResult = null;
-    let dmError = null;
-    try {
-      dmResult = await notifyAssigneesByDm({
-        guild,
-        tasks,
-        trelloCreated: trelloResult.created,
-        boardName: trelloResult.boardName,
-        listName: trelloResult.listName,
-        preferredMembers,
-        transcriptPath,
-      });
-      const dmReport = formatDmNotifyForDiscord(dmResult);
-      if (dmReport) await channel.send(dmReport);
-    } catch (error) {
-      dmError = error.message || 'невідома помилка';
-      await channel.send(`📬 **DM:** не вдалося надіслати особисті задачі — ${dmError}`);
-    }
+    await channel.send({
+      embeds: [buildOrchestratorEmbed(orchestratorResult)],
+    });
+
+    const dmReport = formatDmNotifyForDiscord(orchestratorResult.dmResult);
+    if (dmReport) await channel.send(dmReport);
 
     await prompt
       .edit({
-        content: `✅ Картки створено в Trello (${trelloResult.created?.length || 0}).`,
+        content:
+          `✅ Агент завершив роботу: карток ${orchestratorResult.createdCards.length},` +
+          ` DM ${orchestratorResult.sentDms.length}.`,
         components: [],
       })
       .catch(() => {});
@@ -167,9 +166,10 @@ async function confirmAndPushTasksToTrello({
     return {
       status: 'confirmed',
       userId: decision.user.id,
-      trelloResult,
-      dmResult,
-      dmError,
+      trelloResult: orchestratorResult.trelloResult,
+      dmResult: orchestratorResult.dmResult,
+      dmError: null,
+      orchestratorResult,
     };
   } catch (error) {
     const message = error.message || 'невідома помилка';
@@ -178,7 +178,7 @@ async function confirmAndPushTasksToTrello({
     });
     await prompt
       .edit({
-        content: `⚠️ Підтверджено, але Trello впав: ${message}`,
+        content: `⚠️ Підтверджено, але агент впав: ${message}`,
         components: [],
       })
       .catch(() => {});

@@ -9,8 +9,9 @@
  *            ріже на шматки під ліміт OpenAI), генерує підсумок ШІ в текстовий канал
  * 4) Агент задач (agents/tasksAgent.js) бере зміст і повертає JSON задач:
  *    заголовок, відповідальний, дедлайн, зміст
- * 5) Перед Trello — кнопки «Підтвердити / Скасувати» в Discord
- * 6) Після підтвердження: картки в Trello + особисті DM відповідальним
+ * 5) Перед діями агента — кнопки «Підтвердити / Скасувати» в Discord
+ * 6) Після підтвердження оркестратор (function calling) сам викликає
+ *    create_trello_card / send_discord_message
  * 7) /test — бере followup_test.txt → follow-up → JSON → Trello → DM (без голосу)
  * 8) /ask  — питання по змісту останньої зустрічі (ШІ відповідає з follow-up/транскрипту)
  * 9) /history — список минулих зустрічей із підсумками
@@ -394,15 +395,11 @@ async function handleTest(interaction) {
     const tasksJson = JSON.stringify(tasksPayload, null, 2);
     const tasksPath = `${outBase}.tasks.json`;
     fs.writeFileSync(tasksPath, tasksJson, 'utf8');
-    files.push(tasksPath);
+    // JSON лишаємо на диску, у Discord не відправляємо.
 
     await sendEmbedMessage(
       interaction.channel,
       buildTasksEmbed(tasksPayload.tasks),
-    );
-    await sendLongMessage(
-      interaction.channel,
-      `🧾 **JSON задач**\n\`\`\`json\n${tasksJson}\n\`\`\``,
     );
 
     if (!tasksPayload.tasks.length) {
@@ -433,6 +430,9 @@ async function handleTest(interaction) {
       transcriptPath,
       requesterId: interaction.user.id,
       includeTasksEmbed: false,
+      openai,
+      model: TASKS_MODEL,
+      summary,
       trelloConfig: {
         apiKey: trelloApiKey,
         token: trelloToken,
@@ -1223,14 +1223,10 @@ async function processTranscriptAndSummary({
       const tasksJson = JSON.stringify(tasksPayload, null, 2);
       tasksPath = filePath.replace(/\.wav$/i, '.tasks.json');
       fs.writeFileSync(tasksPath, tasksJson, 'utf8');
-      files.push(tasksPath);
+      // JSON лишаємо на диску, у Discord не відправляємо.
 
       if (textChannel?.isTextBased?.() || textChannel?.send) {
         await sendEmbedMessage(textChannel, buildTasksEmbed(tasksPayload.tasks));
-        await sendLongMessage(
-          textChannel,
-          `🧾 **JSON задач**\n\`\`\`json\n${tasksJson}\n\`\`\``,
-        );
         tasksPosted = true;
       }
 
@@ -1252,6 +1248,9 @@ async function processTranscriptAndSummary({
               preferredMembers,
               requesterId: null,
               includeTasksEmbed: false,
+              openai,
+              model: TASKS_MODEL,
+              summary,
               trelloConfig: {
                 apiKey: trelloApiKey,
                 token: trelloToken,
