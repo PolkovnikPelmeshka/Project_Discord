@@ -1,4 +1,4 @@
-# FollowUp Bot (Project_Discord)
+# followup-bot
 
 Discord-бот для запису зустрічей, AI follow-up, задач у Trello і особистих нагадувань.
 
@@ -85,8 +85,8 @@ ffmpeg -version
 ## Встановлення
 
 ```bash
-git clone https://github.com/PolkovnikPelmeshka/Project_Discord
-cd Project_Discord
+git clone https://github.com/PolkovnikPelmeshka/followup-bot
+cd followup-bot
 npm install
 ```
 
