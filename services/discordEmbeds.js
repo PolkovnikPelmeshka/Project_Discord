@@ -1,0 +1,201 @@
+/**
+ * Discord Embed-и для Follow-up → задачі → Trello.
+ */
+
+const { EmbedBuilder } = require('discord.js');
+
+const COLORS = {
+  followUp: 0x5865f2, // Discord blurple
+  tasks: 0xf0b232, // gold
+  trello: 0x0079bf, // Trello blue
+  success: 0x3ba55d, // green
+  error: 0xed4245, // red
+};
+
+const SECTION_EMOJI = {
+  підсумок: '📝',
+  summary: '📝',
+  рішення: '✅',
+  decisions: '✅',
+  задачі: '🎯',
+  tasks: '🎯',
+  action: '🎯',
+  next: '➡️',
+  ризики: '⚠️',
+  risks: '⚠️',
+};
+
+function truncate(text, max) {
+  const value = String(text || '').trim();
+  if (!value) return '—';
+  if (value.length <= max) return value;
+  return `${value.slice(0, max - 1)}…`;
+}
+
+/**
+ * Ріже markdown-розділи "## Заголовок" на поля embed.
+ */
+function parseMarkdownSections(text) {
+  const raw = String(text || '').trim();
+  if (!raw) return [];
+
+  const parts = raw.split(/^##\s+/m).filter(Boolean);
+  if (parts.length <= 1 && !/^##\s+/m.test(raw)) {
+    return [];
+  }
+
+  return parts
+    .map((part) => {
+      const nl = part.indexOf('\n');
+      const name = (nl === -1 ? part : part.slice(0, nl)).trim();
+      const value = (nl === -1 ? '' : part.slice(nl + 1)).trim();
+      if (!name) return null;
+      return { name, value: value || '—' };
+    })
+    .filter(Boolean);
+}
+
+function sectionFieldName(heading) {
+  const key = heading.trim().toLowerCase();
+  const emoji =
+    SECTION_EMOJI[key] ||
+    Object.entries(SECTION_EMOJI).find(([k]) => key.includes(k))?.[1] ||
+    '📌';
+  return `${emoji} ${heading}`.slice(0, 256);
+}
+
+/**
+ * Embed для Follow-up / підсумку розмови.
+ */
+function buildFollowUpEmbed(summary, options = {}) {
+  const {
+    title = '📋 Follow-up',
+    footer = null,
+    color = COLORS.followUp,
+  } = options;
+
+  const embed = new EmbedBuilder()
+    .setColor(color)
+    .setTitle(title)
+    .setTimestamp();
+
+  if (footer) embed.setFooter({ text: footer });
+
+  const sections = parseMarkdownSections(summary);
+  if (sections.length) {
+    for (const section of sections.slice(0, 25)) {
+      embed.addFields({
+        name: sectionFieldName(section.name),
+        value: truncate(section.value, 1024),
+        inline: false,
+      });
+    }
+  } else {
+    embed.setDescription(truncate(summary, 4096));
+  }
+
+  return embed;
+}
+
+/**
+ * Embed зі списком задач (одне поле на задачу).
+ */
+function buildTasksEmbed(tasks, options = {}) {
+  const { title = '🎯 Задачі з Follow-up', color = COLORS.tasks } = options;
+
+  const embed = new EmbedBuilder()
+    .setColor(color)
+    .setTitle(title)
+    .setTimestamp();
+
+  if (!tasks?.length) {
+    embed.setDescription('Явних задач у змісті розмови немає.');
+    return embed;
+  }
+
+  embed.setDescription(`Знайдено **${tasks.length}** задач(і) для Trello.`);
+
+  for (const [index, task] of tasks.slice(0, 25).entries()) {
+    const assignee = task.відповідальний || 'не призначено';
+    const due = task.дедлайн || 'без дедлайну';
+    const body = task.зміст || '—';
+    const name = `📌 ${index + 1}. ${task.заголовок || 'Без назви'}`.slice(0, 256);
+    const value = [
+      `👤 **Відповідальний:** ${assignee}`,
+      `⏰ **Дедлайн:** ${due}`,
+      `📄 **Зміст:** ${truncate(body, 800)}`,
+    ].join('\n');
+
+    embed.addFields({ name, value: truncate(value, 1024), inline: false });
+  }
+
+  if (tasks.length > 25) {
+    embed.setFooter({ text: `Показано 25 з ${tasks.length} задач` });
+  }
+
+  return embed;
+}
+
+/**
+ * Embed звіту про створення карток у Trello.
+ */
+function buildTrelloUploadEmbed(result, options = {}) {
+  if (result?.skipped) {
+    return new EmbedBuilder()
+      .setColor(COLORS.error)
+      .setTitle('📥 Trello')
+      .setDescription(result.reason || 'Нічого не створено')
+      .setTimestamp();
+  }
+
+  const {
+    title = '📥 Follow-up → Trello',
+    color = COLORS.trello,
+  } = options;
+
+  const embed = new EmbedBuilder()
+    .setColor(color)
+    .setTitle(title)
+    .setDescription(
+      [
+        `✅ Створено карток: **${result.created.length}**`,
+        `🗂 Дошка: **${result.boardName}**`,
+        `📂 Список: **${result.listName}**`,
+      ].join('\n'),
+    )
+    .setTimestamp();
+
+  for (const [index, item] of (result.created || []).slice(0, 25).entries()) {
+    const member = item.memberMatched
+      ? `👤 ${item.assignee}`
+      : item.assignee
+        ? `👤 ${item.assignee} _(немає на дошці)_`
+        : '👤 не призначено';
+    const due = item.due ? `⏰ ${item.due.slice(0, 10)}` : '⏰ без дедлайну';
+    const link = item.url ? `[відкрити картку](${item.url})` : '—';
+
+    embed.addFields({
+      name: `🃏 ${index + 1}. ${truncate(item.title, 200)}`.slice(0, 256),
+      value: `${member}\n${due}\n🔗 ${link}`,
+      inline: true,
+    });
+  }
+
+  return embed;
+}
+
+function buildTrelloErrorEmbed(message) {
+  return new EmbedBuilder()
+    .setColor(COLORS.error)
+    .setTitle('📥 Trello — помилка')
+    .setDescription(`Не вдалося створити картки.\n\`\`\`${truncate(message, 900)}\`\`\``)
+    .setTimestamp();
+}
+
+module.exports = {
+  COLORS,
+  buildFollowUpEmbed,
+  buildTasksEmbed,
+  buildTrelloUploadEmbed,
+  buildTrelloErrorEmbed,
+};

@@ -1,7 +1,20 @@
 /**
  * Завантаження JSON-задач у Trello після розмови.
- * Для кожної задачі створюється картка з описом, дедлайном і відповідальним.
+ * Для кожної задачі створюється картка з описом, дедлайном, міткою і відповідальним.
  */
+
+const COVER_COLORS = [
+  'blue',
+  'green',
+  'orange',
+  'purple',
+  'red',
+  'yellow',
+  'sky',
+  'lime',
+  'pink',
+  'black',
+];
 
 async function uploadTasksToTrello(tasks, options) {
   const {
@@ -32,13 +45,16 @@ async function uploadTasksToTrello(tasks, options) {
     });
 
   const members = await fetchBoardMembers(apiBase, auth, boardId);
+  const labels = await ensureFollowUpLabels(apiBase, auth, boardId);
   const created = [];
 
-  for (const task of tasks) {
-    const title = task.заголовок || 'Задача без назви';
+  for (const [index, task] of tasks.entries()) {
+    const title = buildCardTitle(task);
     const description = buildCardDescription(task);
     const due = resolveDueDate(task.дедлайн_iso || task.дедлайн);
     const memberId = matchMemberId(task.відповідальний, members);
+    const labelId = pickLabelId(task, labels, index);
+    const coverColor = COVER_COLORS[index % COVER_COLORS.length];
 
     const card = await createTrelloCard(apiBase, auth, {
       idList: listId,
@@ -46,15 +62,19 @@ async function uploadTasksToTrello(tasks, options) {
       desc: description,
       due,
       idMembers: memberId ? [memberId] : [],
+      idLabels: labelId ? [labelId] : [],
     });
 
+    await setCardCover(apiBase, auth, card.id, coverColor).catch(() => null);
+
     created.push({
-      title,
+      title: task.заголовок || title,
       assignee: task.відповідальний || null,
       memberMatched: Boolean(memberId),
       due: due || null,
       url: card.shortUrl || card.url,
       id: card.id,
+      coverColor,
     });
   }
 
@@ -68,13 +88,95 @@ async function uploadTasksToTrello(tasks, options) {
   };
 }
 
+function buildCardTitle(task) {
+  const base = (task.заголовок || 'Задача без назви').trim();
+  if (/^[\u{1F300}-\u{1FAFF}]/u.test(base)) return base.slice(0, 16384);
+  return `🎯 ${base}`.slice(0, 16384);
+}
+
 function buildCardDescription(task) {
-  const lines = [];
-  if (task.зміст) lines.push(task.зміст);
-  lines.push('');
-  lines.push(`Відповідальний: ${task.відповідальний || 'не вказано'}`);
-  lines.push(`Дедлайн: ${task.дедлайн || 'не вказано'}`);
-  return lines.join('\n').trim();
+  const assignee = task.відповідальний || 'не вказано';
+  const due = task.дедлайн || 'не вказано';
+  const body = (task.зміст || '').trim() || '—';
+
+  return [
+    '### 📋 Follow-up задача',
+    '',
+    '#### 📄 Зміст',
+    body,
+    '',
+    '---',
+    '',
+    `👤 **Відповідальний:** ${assignee}`,
+    `⏰ **Дедлайн:** ${due}`,
+    '',
+    '_Створено FollowUp Bot_',
+  ].join('\n');
+}
+
+async function ensureFollowUpLabels(apiBase, auth, boardId) {
+  const existing = await trelloGet(apiBase, `/boards/${boardId}/labels`, auth, {
+    fields: 'name,color',
+  });
+
+  const wanted = [
+    { name: 'Follow-up', color: 'blue' },
+    { name: '🔥 Терміново', color: 'red' },
+    { name: '👤 Призначено', color: 'green' },
+    { name: '📅 З дедлайном', color: 'orange' },
+  ];
+
+  const byName = new Map(
+    existing.map((label) => [String(label.name || '').trim().toLowerCase(), label]),
+  );
+
+  const resolved = [];
+  for (const item of wanted) {
+    const key = item.name.toLowerCase();
+    let label = byName.get(key);
+    if (!label) {
+      label = await createBoardLabel(apiBase, auth, boardId, item.name, item.color);
+      byName.set(key, label);
+    }
+    resolved.push(label);
+  }
+
+  return resolved;
+}
+
+async function createBoardLabel(apiBase, auth, boardId, name, color) {
+  const params = new URLSearchParams({
+    ...auth,
+    name,
+    color: color || 'blue',
+  });
+  const response = await fetch(`${apiBase}/boards/${boardId}/labels?${params.toString()}`, {
+    method: 'POST',
+    headers: { Accept: 'application/json' },
+  });
+  if (!response.ok) {
+    const body = await response.text();
+    throw new Error(`Trello create label failed (${response.status}): ${body.slice(0, 300)}`);
+  }
+  return response.json();
+}
+
+function pickLabelId(task, labels, index) {
+  if (!labels?.length) return null;
+
+  const byName = (needle) =>
+    labels.find((label) => String(label.name || '').toLowerCase().includes(needle));
+
+  const hasDue = Boolean(task.дедлайн || task.дедлайн_iso);
+  const hasAssignee = Boolean(task.відповідальний);
+  const urgent =
+    /термін|urgent|asap|сьогодні|завтра/i.test(String(task.дедлайн || '')) ||
+    /термін|urgent|asap/i.test(String(task.заголовок || ''));
+
+  if (urgent && byName('терміново')) return byName('терміново').id;
+  if (hasDue && byName('дедлайн')) return byName('дедлайн').id;
+  if (hasAssignee && byName('призначено')) return byName('призначено').id;
+  return labels[index % labels.length]?.id || labels[0]?.id || null;
 }
 
 async function resolveBoardAndList({ apiBase, auth, boardId, listId, listName }) {
@@ -217,7 +319,11 @@ function resolveDueDate(value) {
   return null;
 }
 
-async function createTrelloCard(apiBase, auth, { idList, name, desc, due, idMembers }) {
+async function createTrelloCard(
+  apiBase,
+  auth,
+  { idList, name, desc, due, idMembers, idLabels },
+) {
   const params = new URLSearchParams({
     ...auth,
     idList,
@@ -227,6 +333,7 @@ async function createTrelloCard(apiBase, auth, { idList, name, desc, due, idMemb
   });
   if (due) params.set('due', due);
   if (idMembers?.length) params.set('idMembers', idMembers.join(','));
+  if (idLabels?.length) params.set('idLabels', idLabels.join(','));
 
   const response = await fetch(`${apiBase}/cards?${params.toString()}`, {
     method: 'POST',
@@ -236,6 +343,31 @@ async function createTrelloCard(apiBase, auth, { idList, name, desc, due, idMemb
   if (!response.ok) {
     const body = await response.text();
     throw new Error(`Trello create card failed (${response.status}): ${body.slice(0, 300)}`);
+  }
+
+  return response.json();
+}
+
+async function setCardCover(apiBase, auth, cardId, color) {
+  if (!cardId || !color) return null;
+
+  const response = await fetch(
+    `${apiBase}/cards/${cardId}?${new URLSearchParams(auth)}`,
+    {
+      method: 'PUT',
+      headers: {
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        cover: { color, size: 'normal', brightness: 'dark' },
+      }),
+    },
+  );
+
+  if (!response.ok) {
+    const body = await response.text();
+    throw new Error(`Trello cover failed (${response.status}): ${body.slice(0, 200)}`);
   }
 
   return response.json();
@@ -282,4 +414,6 @@ function formatTrelloUploadForDiscord(result) {
 module.exports = {
   uploadTasksToTrello,
   formatTrelloUploadForDiscord,
+  buildCardDescription,
+  buildCardTitle,
 };

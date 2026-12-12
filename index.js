@@ -34,6 +34,12 @@ const {
   ChannelType,
   MessageFlags,
 } = require('discord.js');
+const {
+  buildFollowUpEmbed,
+  buildTasksEmbed,
+  buildTrelloUploadEmbed,
+  buildTrelloErrorEmbed,
+} = require('./services/discordEmbeds');
 
 // Голосовий шар Discord:
 // - joinVoiceChannel — підключитись до voice
@@ -54,14 +60,8 @@ const OpenAI = require('openai');
 // toFile перетворює Buffer у File-like об’єкт для API транскрипції без тимчасових файлів.
 const { toFile } = require('openai');
 // Агент задач: зміст розмови → JSON список задач.
-const {
-  runTasksAgent,
-  formatTasksForDiscord,
-} = require('./agents/tasksAgent');
-const {
-  uploadTasksToTrello,
-  formatTrelloUploadForDiscord,
-} = require('./services/trelloTasks');
+const { runTasksAgent } = require('./agents/tasksAgent');
+const { uploadTasksToTrello } = require('./services/trelloTasks');
 
 // --- Конфігурація з оточення та константи аудіо ---
 
@@ -309,9 +309,12 @@ async function handleTest(interaction) {
     fs.writeFileSync(summaryPath, summary, 'utf8');
     files.push(summaryPath);
 
-    await sendLongMessage(
+    await sendEmbedMessage(
       interaction.channel,
-      `📋 **Follow-up (тест)**\n\n${summary}`,
+      buildFollowUpEmbed(summary, {
+        title: '📋 Follow-up (тест)',
+        footer: 'джерело: followup_test.txt',
+      }),
     );
 
     await interaction.editReply('Follow-up готовий. Витягую задачі в JSON...');
@@ -325,7 +328,10 @@ async function handleTest(interaction) {
     fs.writeFileSync(tasksPath, tasksJson, 'utf8');
     files.push(tasksPath);
 
-    await sendLongMessage(interaction.channel, formatTasksForDiscord(tasksPayload.tasks));
+    await sendEmbedMessage(
+      interaction.channel,
+      buildTasksEmbed(tasksPayload.tasks),
+    );
     await sendLongMessage(
       interaction.channel,
       `🧾 **JSON задач**\n\`\`\`json\n${tasksJson}\n\`\`\``,
@@ -362,9 +368,9 @@ async function handleTest(interaction) {
     fs.writeFileSync(trelloPath, JSON.stringify(trelloResult, null, 2), 'utf8');
     files.push(trelloPath);
 
-    await sendLongMessage(
+    await sendEmbedMessage(
       interaction.channel,
-      formatTrelloUploadForDiscord(trelloResult),
+      buildTrelloUploadEmbed(trelloResult),
     );
 
     await interaction.editReply({
@@ -873,9 +879,9 @@ async function processTranscriptAndSummary({
     files.push(summaryPath);
 
     if (textChannel?.isTextBased?.() || textChannel?.send) {
-      await sendLongMessage(
+      await sendEmbedMessage(
         textChannel,
-        `📋 **Підсумок розмови**\n\n${summary}`,
+        buildFollowUpEmbed(summary, { title: '📋 Follow-up розмови' }),
       );
       summaryPosted = true;
     }
@@ -901,7 +907,7 @@ async function processTranscriptAndSummary({
       files.push(tasksPath);
 
       if (textChannel?.isTextBased?.() || textChannel?.send) {
-        await sendLongMessage(textChannel, formatTasksForDiscord(tasksPayload.tasks));
+        await sendEmbedMessage(textChannel, buildTasksEmbed(tasksPayload.tasks));
         await sendLongMessage(
           textChannel,
           `🧾 **JSON задач**\n\`\`\`json\n${tasksJson}\n\`\`\``,
@@ -934,18 +940,18 @@ async function processTranscriptAndSummary({
           trelloUploaded = !trelloResult.skipped && trelloResult.created.length > 0;
 
           if (textChannel?.isTextBased?.() || textChannel?.send) {
-            await sendLongMessage(
+            await sendEmbedMessage(
               textChannel,
-              formatTrelloUploadForDiscord(trelloResult),
+              buildTrelloUploadEmbed(trelloResult),
             );
           }
         } catch (error) {
           console.error('Trello upload failed:', error);
           trelloError = error.message || 'невідома помилка';
           if (textChannel?.isTextBased?.() || textChannel?.send) {
-            await sendLongMessage(
+            await sendEmbedMessage(
               textChannel,
-              `📥 **Trello:** не вдалося створити картки — ${trelloError}`,
+              buildTrelloErrorEmbed(trelloError),
             );
           }
         }
@@ -1034,6 +1040,19 @@ async function sendLongMessage(channel, content) {
   const chunks = splitDiscordMessage(content, DISCORD_MESSAGE_LIMIT);
   for (const chunk of chunks) {
     await channel.send(chunk);
+  }
+}
+
+/**
+ * Надсилає один або кілька Discord Embed у канал.
+ */
+async function sendEmbedMessage(channel, embeds) {
+  if (!channel?.send) return;
+  const list = (Array.isArray(embeds) ? embeds : [embeds]).filter(Boolean);
+  if (!list.length) return;
+
+  for (let i = 0; i < list.length; i += 10) {
+    await channel.send({ embeds: list.slice(i, i + 10) });
   }
 }
 
